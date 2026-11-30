@@ -13,6 +13,8 @@ use tokio::net::UnixStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::channel::codex_thread::codexHome_get;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An open JSON-RPC connection to the daemon.
@@ -207,16 +209,12 @@ impl CodexAppServer
 	}
 }
 
-/// `$CODEX_HOME/app-server-control/app-server-control.sock`, or under `~/.codex`.
+/// `$CODEX_HOME/app-server-control/app-server-control.sock`.
 fn controlSocket_get() -> Option<PathBuf>
 {
-	let home = match std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty())
-	{
-		Some(dir) => PathBuf::from(dir),
-		None => PathBuf::from(std::env::var_os("HOME")?).join(".codex"),
-	};
 	return Some(
-		home.join("app-server-control")
+		codexHome_get()?
+			.join("app-server-control")
 			.join("app-server-control.sock"),
 	);
 }

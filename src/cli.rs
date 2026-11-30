@@ -1,28 +1,31 @@
 //! Command line front: configuration and tests without an MCP client. Uses the same
 //! registry and launcher as the MCP server.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::channel::Channel;
+use crate::application::Application;
 use crate::channel::claude_peer::ClaudeLiveSession;
 use crate::channel::codex_app_server::CodexAppServer;
+use crate::channel::{Channel, DiscoveredSession};
 use crate::pulse::{PulseLauncher, PulseRequest};
 use crate::registry::Registry;
 use crate::session::Session;
 
 pub const USAGE: &str = "commandes (sans commande : serveur MCP) :
-  config                     fichier de configuration et son contenu
-  doctor                     vérifie la configuration, les sessions Claude ouvertes,
-                             le démon codex et les commandes de repli
-  app list                   applications et canaux de réveil
-  session list               sessions déclarées
-  session discover           sessions Claude ouvertes sur la machine
-  session add                déclare une session Claude ouverte (interactif)
-  session declare <clé> <application> <sessionId> <cwd> [description]
-  session remove <clé>
+  applist                                  applications accessibles et leur canal
+  session <app> list [nom_partiel]         sessions de l'application : déclarées et
+                                           trouvées sur la machine (non déclarées)
+  session <app> add [nom_partiel]          déclare une session trouvée (interactif)
+  session <app> declare <clé> <sessionId> <cwd> [description]
+  session <app> remove|disable|enable <clé>
+  sessions                                 toutes les sessions déclarées
   pulse <clé> [--from <clé>]                       réveil détaché
-  pulse-wait <clé> [--from <clé>] [--timeout <s>]  réveil et attente";
+  pulse-wait <clé> [--from <clé>] [--timeout <s>]  réveil et attente
+  doctor                                   vérifie configuration, sessions, démon codex
+                                           et commandes de repli
+  config                                   fichier de configuration et son contenu";
 
 /// Runs one command; `words` are the command line words after the global options.
 pub async fn run(
@@ -36,35 +39,44 @@ pub async fn run(
 	{
 		["config"] => config_show(registry),
 		["doctor"] => doctor(registry).await,
-		["app", "list"] => applications_show(registry),
-		["session", "list"] => sessions_show(registry),
-		["session", "discover"] => discover_show(registry),
-		["session", "add"] => session_add(registry),
-		[
-			"session",
-			"declare",
-			key,
-			application,
-			sessionId,
-			cwd,
-			description @ ..,
-		] =>
+		["applist"] => applications_show(registry),
+		["sessions"] => sessions_show(registry),
+		["session", application, command @ ..] =>
 		{
-			let session = Session {
-				application: application.to_string(),
-				sessionId: sessionId.to_string(),
-				cwd: cwd.to_string(),
-				description: description.join(" "),
-			};
-			registry.session_set(key, &session)?;
-			println!("Session « {} » déclarée.", key);
-			Ok(())
-		}
-		["session", "remove", key] =>
-		{
-			registry.session_remove(key)?;
-			println!("Session « {} » supprimée.", key);
-			Ok(())
+			let target = ApplicationTarget::get(registry, application)?;
+			match command
+			{
+				["list", filter @ ..] => target.list(&filter.join(" ")),
+				["add", filter @ ..] => target.add(&filter.join(" ")),
+				["declare", key, sessionId, cwd, description @ ..] =>
+				{
+					target.declare(key, sessionId, cwd, &description.join(" "))
+				}
+				["remove", key] =>
+				{
+					registry.sessionOf_get(application, key)?;
+					registry.session_remove(key)?;
+					println!("Session « {} » supprimée.", key);
+					Ok(())
+				}
+				[action @ ("disable" | "enable"), key] =>
+				{
+					registry.sessionOf_get(application, key)?;
+					let enabled = *action == "enable";
+					registry.session_enabledSet(key, enabled)?;
+					println!(
+						"Session « {} » {}.",
+						key,
+						if enabled { "activée" } else { "désactivée" }
+					);
+					Ok(())
+				}
+				_ => Err(format!(
+					"commande de session inconnue « {} »\n\n{}",
+					command.join(" "),
+					USAGE
+				)),
+			}
 		}
 		["pulse", key, options @ ..] =>
 		{
@@ -141,6 +153,284 @@ impl<'a> PulseOptions<'a>
 	}
 }
 
+/// One application and its sessions, for the `session <app> …` commands.
+struct ApplicationTarget<'a>
+{
+	registry: &'a Registry,
+	name: String,
+	application: Application,
+}
+
+impl<'a> ApplicationTarget<'a>
+{
+	fn get(registry: &'a Registry, name: &str) -> Result<ApplicationTarget<'a>, String>
+	{
+		let mut applications = registry.applications_get()?;
+		let Some(application) = applications.remove(name)
+		else
+		{
+			let names: Vec<String> = applications.into_keys().collect();
+			return Err(format!(
+				"application « {} » inconnue ; applications : {} (voir `applist`)",
+				name,
+				names.join(", ")
+			));
+		};
+		return Ok(ApplicationTarget {
+			registry,
+			name: name.to_string(),
+			application,
+		});
+	}
+
+	fn declared_get(&self) -> Result<BTreeMap<String, Session>, String>
+	{
+		return Ok(self
+			.registry
+			.sessions_get()?
+			.into_iter()
+			.filter(|(_, session)| session.application == self.name)
+			.collect());
+	}
+
+	/// Sessions found on the machine and not yet declared for this application.
+	fn undeclared_get(&self, filter: &str) -> Result<Vec<DiscoveredSession>, String>
+	{
+		let declared = self.declared_get()?;
+		return Ok(self
+			.application
+			.channel
+			.sessions_discover()
+			.into_iter()
+			.filter(|found| {
+				!declared
+					.values()
+					.any(|session| session.sessionId == found.sessionId)
+			})
+			.filter(|found| filter_matches(filter, &[&found.name, &found.cwd, &found.sessionId]))
+			.collect());
+	}
+
+	fn list(&self, filter: &str) -> Result<(), String>
+	{
+		println!(
+			"Application « {} » [{}]",
+			self.name,
+			self.application.channel.name_get()
+		);
+		let found = self.application.channel.sessions_discover();
+
+		let declared: Vec<(String, Session)> = self
+			.declared_get()?
+			.into_iter()
+			.filter(|(key, session)| {
+				filter_matches(
+					filter,
+					&[key, &session.description, &session.cwd, &session.sessionId],
+				)
+			})
+			.collect();
+		println!("\nDéclarées ({}) :", declared.len());
+		for (key, session) in &declared
+		{
+			let state = match found
+				.iter()
+				.find(|found| found.sessionId == session.sessionId)
+			{
+				Some(found) if self.application.channel == Channel::ClaudePeer =>
+				{
+					format!(", ouverte : {}", found.detail)
+				}
+				_ => String::new(),
+			};
+			println!(
+				"  {} [{}{}]",
+				key,
+				if session.enabled
+				{
+					"activée"
+				}
+				else
+				{
+					"désactivée"
+				},
+				state
+			);
+			println!("    sessionId : {}", session.sessionId);
+			println!("    dossier   : {}", session.cwd);
+			if !session.description.is_empty()
+			{
+				println!("    {}", session.description);
+			}
+		}
+
+		if self.application.channel == Channel::Command
+		{
+			println!(
+				"\n(canal `command` : pas de découverte, déclarer avec `session {} add`)",
+				self.name
+			);
+			return Ok(());
+		}
+		let undeclared = self.undeclared_get(filter)?;
+		println!("\nTrouvées non déclarées ({}) :", undeclared.len());
+		discovered_show(&undeclared);
+		if !undeclared.is_empty()
+		{
+			println!(
+				"\nDéclarer : ./defib session {} add [nom_partiel]",
+				self.name
+			);
+		}
+		return Ok(());
+	}
+
+	/// Interactive declaration: choice among the undeclared sessions found, or manual
+	/// entry when the channel has no discovery.
+	fn add(&self, filter: &str) -> Result<(), String>
+	{
+		let (sessionId, cwd, nameDefault) = if self.application.channel == Channel::Command
+		{
+			let sessionId = prompt("Identifiant de session (sessionId)", None)?;
+			let currentDir = std::env::current_dir()
+				.map(|dir| dir.to_string_lossy().into_owned())
+				.unwrap_or_default();
+			let cwd = prompt("Dossier de travail (absolu)", Some(&currentDir))?;
+			(sessionId, cwd, String::new())
+		}
+		else
+		{
+			let undeclared = self.undeclared_get(filter)?;
+			if undeclared.is_empty()
+			{
+				return Err(format!(
+					"aucune session non déclarée trouvée pour « {} »{} (voir `session {} list`)",
+					self.name,
+					if filter.is_empty()
+					{
+						String::new()
+					}
+					else
+					{
+						format!(" avec « {} »", filter)
+					},
+					self.name
+				));
+			}
+			discovered_show(&undeclared);
+			let defaultChoice = (undeclared.len() == 1).then_some("1");
+			let choice = prompt("\nNuméro de la session à déclarer", defaultChoice)?;
+			let index = choice
+				.parse::<usize>()
+				.ok()
+				.filter(|index| (1..=undeclared.len()).contains(index))
+				.ok_or_else(|| format!("choix invalide « {} »", choice))?;
+			let chosen = undeclared[index - 1].clone();
+			(chosen.sessionId, chosen.cwd, chosen.name)
+		};
+
+		let key = prompt("Clé de la session", Some(&self.key_suggest(&cwd)?))?;
+		let description = prompt("Description", Some(&nameDefault))?;
+		return self.declare(&key, &sessionId, &cwd, &description);
+	}
+
+	fn declare(
+		&self,
+		key: &str,
+		sessionId: &str,
+		cwd: &str,
+		description: &str,
+	) -> Result<(), String>
+	{
+		let session = Session {
+			application: self.name.clone(),
+			sessionId: sessionId.to_string(),
+			cwd: cwd.to_string(),
+			description: description.to_string(),
+			enabled: true,
+		};
+		self.registry.session_set(key, &session)?;
+		println!(
+			"Session « {} » déclarée ({} {}).",
+			key, self.name, sessionId
+		);
+		return Ok(());
+	}
+
+	/// `<project dir>-agent`, restricted to key characters, suffixed if already taken.
+	fn key_suggest(&self, cwd: &str) -> Result<String, String>
+	{
+		let project = Path::new(cwd)
+			.file_name()
+			.map(|name| name.to_string_lossy().to_lowercase())
+			.unwrap_or_default();
+		let cleaned: String = project
+			.chars()
+			.map(|c| {
+				if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+				{
+					c
+				}
+				else
+				{
+					'-'
+				}
+			})
+			.collect();
+		let cleaned = cleaned.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+		let base = if cleaned.is_empty()
+		{
+			"session-agent".to_string()
+		}
+		else
+		{
+			format!("{}-agent", cleaned)
+		};
+
+		let existing = self.registry.sessions_get()?;
+		let mut key = base.clone();
+		let mut suffix = 2;
+		while existing.contains_key(&key)
+		{
+			key = format!("{}-{}", base, suffix);
+			suffix += 1;
+		}
+		return Ok(key);
+	}
+}
+
+/// Case-insensitive substring match on any field; an empty filter matches everything.
+fn filter_matches(filter: &str, fields: &[&str]) -> bool
+{
+	let filter = filter.trim().to_lowercase();
+	return filter.is_empty()
+		|| fields
+			.iter()
+			.any(|field| field.to_lowercase().contains(&filter));
+}
+
+fn discovered_show(sessions: &[DiscoveredSession])
+{
+	for (index, session) in sessions.iter().enumerate()
+	{
+		println!(
+			"  {:>2}. {} [{}]",
+			index + 1,
+			if session.name.is_empty()
+			{
+				"(sans nom)"
+			}
+			else
+			{
+				&session.name
+			},
+			session.detail
+		);
+		println!("      sessionId : {}", session.sessionId);
+		println!("      dossier   : {}", session.cwd);
+	}
+}
+
 fn config_show(registry: &Registry) -> Result<(), String>
 {
 	let path = registry.filePath_get();
@@ -153,9 +443,19 @@ fn config_show(registry: &Registry) -> Result<(), String>
 
 fn applications_show(registry: &Registry) -> Result<(), String>
 {
+	let sessions = registry.sessions_get()?;
 	for (name, application) in registry.applications_get()?
 	{
-		println!("{} [{}]", name, channel_name(application.channel));
+		let count = sessions
+			.values()
+			.filter(|session| session.application == name)
+			.count();
+		println!(
+			"{} [{}] — {} session(s) déclarée(s)",
+			name,
+			application.channel.name_get(),
+			count
+		);
 		println!(
 			"  commande : {} {}",
 			application.command,
@@ -166,6 +466,7 @@ fn applications_show(registry: &Registry) -> Result<(), String>
 			println!("  {}", application.description);
 		}
 	}
+	println!("\nSessions d'une application : ./defib session <app> list");
 	return Ok(());
 }
 
@@ -174,11 +475,24 @@ fn sessions_show(registry: &Registry) -> Result<(), String>
 	let sessions = registry.sessions_get()?;
 	if sessions.is_empty()
 	{
-		println!("Aucune session déclarée (voir `session add` ou `session declare`).");
+		println!("Aucune session déclarée (voir `session <app> add`).");
 	}
 	for (key, session) in sessions
 	{
-		println!("{} → {} {}", key, session.application, session.sessionId);
+		println!(
+			"{} → {} {} [{}]",
+			key,
+			session.application,
+			session.sessionId,
+			if session.enabled
+			{
+				"activée"
+			}
+			else
+			{
+				"désactivée"
+			}
+		);
 		println!("  dossier : {}", session.cwd);
 		if !session.description.is_empty()
 		{
@@ -186,117 +500,6 @@ fn sessions_show(registry: &Registry) -> Result<(), String>
 		}
 	}
 	return Ok(());
-}
-
-/// Open Claude sessions, numbered, with the keys already declaring them.
-fn discover_show(registry: &Registry) -> Result<(), String>
-{
-	let live = ClaudeLiveSession::all_get();
-	if live.is_empty()
-	{
-		println!("Aucune session Claude ouverte trouvée.");
-	}
-	let declared = registry.sessions_get()?;
-	for (index, session) in live.iter().enumerate()
-	{
-		let keys: Vec<&str> = declared
-			.iter()
-			.filter(|(_, declared)| declared.sessionId == session.sessionId)
-			.map(|(key, _)| key.as_str())
-			.collect();
-		println!(
-			"{:>2}. {} [{}, {}, pid {}]",
-			index + 1,
-			session.name.as_deref().unwrap_or("(sans nom)"),
-			session.entrypoint.as_deref().unwrap_or("?"),
-			session.status.as_deref().unwrap_or("?"),
-			session.pid
-		);
-		println!("    sessionId : {}", session.sessionId);
-		println!("    dossier   : {}", session.cwd);
-		if !keys.is_empty()
-		{
-			println!("    déclarée  : {}", keys.join(", "));
-		}
-	}
-	return Ok(());
-}
-
-/// Interactive declaration of an open Claude session.
-fn session_add(registry: &Registry) -> Result<(), String>
-{
-	let application = registry
-		.applications_get()?
-		.into_iter()
-		.find(|(_, application)| application.channel == Channel::ClaudePeer)
-		.map(|(name, _)| name)
-		.ok_or("aucune application de canal `claude-peer` dans la configuration")?;
-	let live = ClaudeLiveSession::all_get();
-	if live.is_empty()
-	{
-		return Err(
-			"aucune session Claude ouverte : ouvrir la session à déclarer puis relancer"
-				.to_string(),
-		);
-	}
-	discover_show(registry)?;
-
-	let choice = prompt("\nNuméro de la session à déclarer", None)?;
-	let index = choice
-		.parse::<usize>()
-		.ok()
-		.filter(|index| (1..=live.len()).contains(index))
-		.ok_or_else(|| format!("choix invalide « {} »", choice))?;
-	let chosen = &live[index - 1];
-
-	let keyDefault = key_suggest(chosen);
-	let key = prompt("Clé de la session", Some(&keyDefault))?;
-	let descriptionDefault = chosen.name.clone().unwrap_or_default();
-	let description = prompt("Description", Some(&descriptionDefault))?;
-
-	let session = Session {
-		application: application.clone(),
-		sessionId: chosen.sessionId.clone(),
-		cwd: chosen.cwd.clone(),
-		description,
-	};
-	registry.session_set(&key, &session)?;
-	println!(
-		"Session « {} » déclarée ({} {}).",
-		key, application, session.sessionId
-	);
-	return Ok(());
-}
-
-/// `<project dir>-agent`, restricted to the characters of a key.
-fn key_suggest(session: &ClaudeLiveSession) -> String
-{
-	let project = Path::new(&session.cwd)
-		.file_name()
-		.map(|name| name.to_string_lossy().to_lowercase())
-		.unwrap_or_default();
-	let cleaned: String = project
-		.chars()
-		.map(|c| {
-			if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
-			{
-				c
-			}
-			else
-			{
-				'-'
-			}
-		})
-		.collect();
-	let cleaned = cleaned.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-	return if cleaned.is_empty()
-	{
-		"session-agent".to_string()
-	}
-	else
-	{
-		format!("{}-agent", cleaned)
-	};
 }
 
 fn prompt(question: &str, default: Option<&str>) -> Result<String, String>
@@ -460,16 +663,6 @@ async fn doctor(registry: &Registry) -> Result<(), String>
 		return Ok(());
 	}
 	return Err(format!("{} problème(s) détecté(s)", problems));
-}
-
-fn channel_name(channel: Channel) -> &'static str
-{
-	return match channel
-	{
-		Channel::Command => "command",
-		Channel::ClaudePeer => "claude-peer",
-		Channel::CodexAppServer => "codex-app-server",
-	};
 }
 
 /// `command` itself when it contains a `/`, otherwise its first match in `PATH`.

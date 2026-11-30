@@ -16,6 +16,14 @@ pub struct Session
 	/// Free description: project, role of the agent, what it can answer.
 	#[serde(default)]
 	pub description: String,
+	/// A disabled session stays declared but cannot be woken.
+	#[serde(default = "enabled_default")]
+	pub enabled: bool,
+}
+
+fn enabled_default() -> bool
+{
+	return true;
 }
 
 impl Session

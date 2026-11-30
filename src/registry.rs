@@ -151,6 +151,10 @@ impl Registry
 		let session = sessions
 			.remove(key)
 			.ok_or_else(|| format!("session « {} » inconnue (voir session_list)", key))?;
+		if !session.enabled
+		{
+			return Err(format!("session « {} » désactivée : réveil refusé", key));
+		}
 		let application = self
 			.applications_get()?
 			.remove(&session.application)
@@ -175,6 +179,33 @@ impl Registry
 			));
 		}
 		return self.entry_set(SESSIONS, key, Some(session));
+	}
+
+	/// Session `key` of `application` (error if it belongs to another application).
+	pub fn sessionOf_get(&self, application: &str, key: &str) -> Result<Session, String>
+	{
+		let session = self
+			.sessions_get()?
+			.remove(key)
+			.ok_or_else(|| format!("session « {} » inconnue", key))?;
+		if session.application != application
+		{
+			return Err(format!(
+				"la session « {} » appartient à l'application « {} », pas à « {} »",
+				key, session.application, application
+			));
+		}
+		return Ok(session);
+	}
+
+	pub fn session_enabledSet(&self, key: &str, enabled: bool) -> Result<(), String>
+	{
+		let mut session = self
+			.sessions_get()?
+			.remove(key)
+			.ok_or_else(|| format!("session « {} » inconnue", key))?;
+		session.enabled = enabled;
+		return self.entry_set(SESSIONS, key, Some(&session));
 	}
 
 	pub fn session_remove(&self, key: &str) -> Result<(), String>

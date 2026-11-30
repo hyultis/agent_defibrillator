@@ -3,7 +3,8 @@
 # Compile le binaire (release) si besoin, puis lance la commande demandée.
 #   ./defib            aide
 #   ./defib doctor     vérification complète
-#   ./defib session add
+#   ./defib applist
+#   ./defib session claude-code add
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

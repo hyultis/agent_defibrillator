@@ -9,7 +9,6 @@ use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
 use crate::application::PLACEHOLDERS;
-use crate::channel::claude_peer::ClaudeLiveSession;
 use crate::pulse::{PulseLauncher, PulseRequest};
 use crate::registry::Registry;
 use crate::session::Session;
@@ -17,7 +16,7 @@ use crate::session::Session;
 const INSTRUCTIONS: &str = "agent_defibrillator réveille une autre session d'agent (sur un autre projet), par exemple après lui avoir déposé une demande d'information. Il ne transmet aucun contenu : la session réveillée reçoit uniquement le message de réveil fixé par la configuration (par défaut : consulter sa boîte Agent Mail). Déposer d'abord le contenu par le canal habituel, puis réveiller.
 
 Démarche guidée :
-1. `session_list` : sessions réveillables (`session_discover` liste les sessions Claude ouvertes, pour les déclarer), chacune identifiée par une clé explicite unique (ex. `projet1-agent`).
+1. `session_list` : sessions réveillables (`session_discover` liste les sessions trouvées sur la machine — Claude ouvertes, threads Codex récents — pour les déclarer), chacune identifiée par une clé explicite unique (ex. `projet1-agent`).
 2. `pulse` : réveille une session en arrière-plan (recommandé). Renseigner `from` avec ta propre clé déclarée, pour que l'agent réveillé sache qui le réveille et puisse te réveiller en retour.
 3. `pulse_wait` : réveille et attend la fin de la session réveillée. Déconseillé : bloque l'appel et consomme le quota de tokens des deux sessions.
 
@@ -28,6 +27,15 @@ struct KeyParams
 {
 	/// Explicit unique key of the session (ex. `projet1-agent`).
 	key: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DiscoverParams
+{
+	/// Only this application (see `application_list`); all applications when absent.
+	#[serde(default)]
+	application: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -125,25 +133,52 @@ impl DefibrillatorServer
 		return json_pretty(&self.registry.sessions_get()?);
 	}
 
-	/// List the Claude Code sessions currently open on this machine (CLI or Claude Desktop) with their `sessionId`, project directory and name, to declare them with `session_declare` (application `claude-code`).
+	/// List the sessions found on this machine for each application (open Claude Code / Claude Desktop sessions, recent Codex threads) with their `sessionId`, project directory, name and the keys already declaring them, to declare them with `session_declare`.
 	#[tool]
-	async fn session_discover(&self) -> Result<String, String>
+	async fn session_discover(
+		&self,
+		Parameters(params): Parameters<DiscoverParams>,
+	) -> Result<String, String>
 	{
 		let declared = self.registry.sessions_get()?;
-		let sessions: Vec<serde_json::Value> = ClaudeLiveSession::all_get()
-			.into_iter()
-			.map(|live| {
-				let keys: Vec<&String> = declared
-					.iter()
-					.filter(|(_, session)| session.sessionId == live.sessionId)
-					.map(|(key, _)| key)
-					.collect();
-				let mut value = serde_json::to_value(&live).unwrap_or_default();
-				value["declaredAs"] = serde_json::json!(keys);
-				return value;
-			})
-			.collect();
-		return json_pretty(&sessions);
+		let mut result = serde_json::Map::new();
+		for (name, application) in self.registry.applications_get()?
+		{
+			if params
+				.application
+				.as_ref()
+				.is_some_and(|wanted| *wanted != name)
+			{
+				continue;
+			}
+			let sessions: Vec<serde_json::Value> = application
+				.channel
+				.sessions_discover()
+				.into_iter()
+				.map(|found| {
+					let keys: Vec<&String> = declared
+						.iter()
+						.filter(|(_, session)| {
+							session.application == name && session.sessionId == found.sessionId
+						})
+						.map(|(key, _)| key)
+						.collect();
+					let mut value = serde_json::to_value(&found).unwrap_or_default();
+					value["declaredAs"] = serde_json::json!(keys);
+					return value;
+				})
+				.collect();
+			result.insert(name, serde_json::Value::Array(sessions));
+		}
+		if let Some(wanted) = &params.application
+			&& result.is_empty()
+		{
+			return Err(format!(
+				"application « {} » inconnue (voir `application_list`)",
+				wanted
+			));
+		}
+		return json_pretty(&result);
 	}
 
 	/// Declare or replace a wakeable session under an explicit unique key (ex. `projet1-agent`).

@@ -48,17 +48,23 @@ Le script `./defib` (à la racine) compile le binaire si besoin et lance une
 commande, sans client MCP :
 
 ```bash
-./defib                 # aide
-./defib doctor          # vérifie config, sessions Claude ouvertes, démon codex, commandes de repli
-./defib session add     # déclare une session Claude ouverte (choix interactif)
-./defib session list
+./defib                               # aide
+./defib applist                       # applications et leur canal
+./defib session claude-code list      # sessions déclarées + sessions trouvées non déclarées
+./defib session codex list projet1    # filtrées par nom partiel (clé, nom, dossier, id)
+./defib session claude-code add       # déclare une session trouvée (choix interactif)
+./defib session codex disable <clé>   # reste déclarée, réveil refusé (enable pour réactiver)
+./defib session codex remove <clé>
 ./defib pulse <clé> --from <clé>
 ./defib pulse-wait <clé> --timeout 60
+./defib doctor                        # vérifie config, sessions, démon codex, commandes de repli
 ```
 
-Autres commandes : `config`, `app list`, `session discover`,
-`session declare <clé> <application> <sessionId> <cwd> [description]`,
-`session remove <clé>`. Option globale `--config-dir <dossier>` avant la
+Sessions trouvées : sessions Claude Code / Claude Desktop ouvertes (registre
+local), threads Codex récents (`~/.codex/session_index.jsonl`, hors
+sous-agents). Autres commandes : `sessions` (toutes les sessions déclarées),
+`config`, `session <app> declare <clé> <sessionId> <cwd> [description]`
+(sans interaction). Option globale `--config-dir <dossier>` avant la
 commande (ex. `./defib --config-dir /tmp/test doctor`).
 
 ## Lancement
@@ -90,7 +96,7 @@ claude mcp add --scope user agent_defibrillator -- /chemin/vers/agent_defibrilla
 |---|---|
 | `guide` | explication détaillée : concepts, placeholders, démarche |
 | `session_list` | sessions réveillables (clé, application, répertoire, description) |
-| `session_discover` | sessions Claude ouvertes sur la machine (`sessionId`, répertoire, nom, statut), pour les déclarer |
+| `session_discover` | sessions trouvées sur la machine par application (`application` optionnel) : sessions Claude ouvertes, threads Codex récents (`sessionId`, répertoire, nom, état, clés déjà déclarées) |
 | `session_declare` / `session_remove` | déclarer ou retirer une session |
 | `application_list` | applications et leur commande de reprise (lecture seule) |
 | `pulse` | réveil **détaché** (recommandé) |
@@ -117,7 +123,8 @@ applications **uniquement** dans ce fichier :
 			"application": "codex",
 			"sessionId": "<identifiant de la session codex>",
 			"cwd": "/home/moi/projets/projet1",
-			"description": "agent principal de projet1"
+			"description": "agent principal de projet1",
+			"enabled": true
 		}
 	},
 	"pulse": {
