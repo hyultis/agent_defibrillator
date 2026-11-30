@@ -44,7 +44,7 @@ pub struct PulseRequest<'a>
 	pub session: &'a Session,
 	pub application: &'a Application,
 	/// Declared key of the calling session.
-	pub from: Option<&'a str>,
+	pub from: &'a str,
 }
 
 impl PulseRequest<'_>
@@ -61,7 +61,7 @@ impl PulseRequest<'_>
 			.unwrap_or_default();
 		return format!(
 			"{}\n\n(agent_defibrillator, réveil du {})",
-			wakeMessage.replace("{from}", self.from.unwrap_or("inconnue")),
+			wakeMessage.replace("{from}", self.from),
 			now
 		);
 	}
@@ -73,7 +73,7 @@ impl PulseRequest<'_>
 			("message", message),
 			("cwd", &self.session.cwd),
 			("key", self.key),
-			("from", self.from.unwrap_or("")),
+			("from", self.from),
 		])?;
 
 		let mut command = Command::new(&self.application.command);

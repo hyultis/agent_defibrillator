@@ -1,116 +1,119 @@
 # agent_defibrillator
 
-Serveur MCP qui permet à un agent IA de **réveiller une autre session d'agent**
-(sur un autre projet), par exemple après lui avoir déposé une demande
-d'information dans sa boîte Agent Mail.
+MCP server that lets an AI agent **wake another agent session** (working on
+another project), for example after leaving it a request for information in
+its Agent Mail inbox.
 
-Le serveur **ne fait que réveiller** : la session réveillée reçoit uniquement
-le message de réveil défini dans la configuration, jamais un contenu fourni
-par l'appelant, et aucun outil MCP ne permet de définir une commande.
+The server **only wakes**: the woken session receives only the wake message
+defined in the configuration, never content supplied by the caller, and no
+MCP tool can define a command.
 
-Les sessions réveillables sont déclarées sous une **clé explicite unique**
-(ex. `projet1-agent`) qui pointe vers une **application**
-(`claude-code`, `codex`…) et un identifiant de session propre à cette
-application.
+Wakeable sessions are declared under an **explicit unique key**
+(e.g. `projet1-agent`) that points to an **application** (`claude-code`,
+`codex`…) and a session identifier specific to that application.
 
-## Canaux de réveil
+## Wake channels
 
-| canal (`channel`) | application | fonctionnement |
+| channel (`channel`) | application | how it works |
 |---|---|---|
-| `claude-peer` | `claude-code` (Claude Desktop, CLI) | session **ouverte** : le réveil est déposé sur son socket de messagerie local, comme un message d'une autre session Claude ; elle le traite dès qu'elle est inactive. Session fermée : repli sur la commande (`claude --resume … -p …`). |
-| `codex-app-server` | `codex` | démon `codex app-server` lancé : nouveau tour sur le thread (`thread/resume` + `turn/start`) via son socket de contrôle, visible des clients du démon. Démon arrêté : repli sur la commande (`codex exec resume …`). |
-| `command` | toute autre | lance `command` + `args`. |
+| `claude-peer` | `claude-code` (Claude Desktop, CLI) | **open** session: the wake is dropped on its local messaging socket, like a message from another Claude session; it is handled as soon as the session is idle. Closed session: falls back to the command (`claude --resume … -p …`). |
+| `codex-app-server` | `codex` | `codex app-server` daemon running: new turn on the thread (`thread/resume` + `turn/start`) through its control socket, visible to the daemon's clients. Daemon stopped: falls back to the command (`codex exec resume …`). |
+| `command` | any other | runs `command` + `args`. |
 
-Pour `claude-peer` et `codex-app-server`, `args` vide interdit le repli.
+For `claude-peer` and `codex-app-server`, empty `args` forbids the fallback.
 
-`claude-peer` repose sur le protocole **interne et non documenté** de Claude
-Code (observé en 2.1.x, `peerProtocol` 1) : registre
-`~/.claude/sessions/<pid>.json`, jeton `peerToken` du fichier
-`<pid>.<sha256>.key`. Une mise à jour de Claude Code peut le casser ; le serveur
-refuse alors un `peerProtocol` différent.
+`claude-peer` relies on Claude Code's **internal, undocumented** protocol
+(observed in 2.1.x, `peerProtocol` 1): registry `~/.claude/sessions/<pid>.json`,
+`peerToken` from the `<pid>.<sha256>.key` file. A Claude Code update may break
+it; the server then refuses a different `peerProtocol`.
 
-Avec `pulse_wait` :
+With `pulse_wait`:
 
-- `command` : renvoie la sortie de la commande ;
-- `codex-app-server` : renvoie le dernier message de l'agent pour ce tour ;
-- `claude-peer` : attend que la session redevienne inactive, sans réponse (elle
-  répond par ses propres moyens).
+- `command`: returns the command output;
+- `codex-app-server`: returns the agent's last message for that turn;
+- `claude-peer`: waits until the session is idle again, with no answer (it
+  replies through its own means).
 
-## Construction
+## Build
 
 ```bash
 cargo build --release
 ```
 
-## Configuration et tests en ligne de commande
+## Command line configuration and tests
 
-Le script `./defib` (à la racine) compile le binaire si besoin et lance une
-commande, sans client MCP :
+The `./defib` script (at the root) builds the binary if needed and runs a
+command, without an MCP client:
 
 ```bash
-./defib                               # aide
-./defib applist                       # applications et leur canal
-./defib session claude-code list      # sessions déclarées + sessions trouvées non déclarées
-./defib session codex list projet1    # filtrées par nom partiel (clé, nom, dossier, id)
-./defib session claude-code add       # déclare une session trouvée (choix interactif)
-./defib session codex disable <clé>   # reste déclarée, réveil refusé (enable pour réactiver)
-./defib session codex remove <clé>
-./defib pulse <clé> --from <clé>
-./defib pulse-wait <clé> --timeout 60
-./defib doctor                        # vérifie config, sessions, démon codex, commandes de repli
+./defib                                # help
+./defib applist                        # applications and their channel
+./defib session claude-code list       # declared sessions + found, undeclared sessions
+./defib session codex list projet1     # filtered by partial name (key, name, folder, id)
+./defib session claude-code add        # declare a found session (interactive choice)
+./defib keys list                      # every declared key, all applications
+./defib keys disable projet1-agent     # stays declared, wake refused (enable to re-enable)
+./defib keys remove projet1-agent
+./defib pulse projet1-agent --from projet2-agent
+./defib pulse-wait projet1-agent --from projet2-agent --timeout 60
+./defib doctor                         # checks config, sessions, codex daemon, fallback commands
 ```
 
-Sessions trouvées : sessions Claude Code / Claude Desktop ouvertes (registre
-local), threads Codex récents (`~/.codex/session_index.jsonl`, hors
-sous-agents). Autres commandes : `sessions` (toutes les sessions déclarées),
-`config`, `session <app> declare <clé> <sessionId> <cwd> [description]`
-(sans interaction). Option globale `--config-dir <dossier>` avant la
-commande (ex. `./defib --config-dir /tmp/test doctor`).
+`--from` is mandatory for `pulse` and `pulse-wait`: the caller's own declared
+key, so the woken agent knows who woke it.
 
-## Lancement
+Found sessions: open Claude Code / Claude Desktop sessions (local registry),
+recent Codex threads (`~/.codex/session_index.jsonl`, sub-agents excluded).
+Other commands: `config`, `session <app> remove|disable|enable <key>` (key
+checked against the application),
+`session <app> declare <key> <sessionId> <cwd> [description]` (non
+interactive). Global option `--config-dir <folder>` before the command
+(e.g. `./defib --config-dir /tmp/test doctor`).
+
+## Running
 
 ```bash
-# stdio (défaut) : le client MCP lance le binaire
+# stdio (default): the MCP client launches the binary
 agent_defibrillator
 
-# HTTP streamable : un serveur résident, sur http://127.0.0.1:7878/mcp
+# streamable HTTP: a resident server, on http://127.0.0.1:7878/mcp
 agent_defibrillator --http 127.0.0.1:7878
 
-# dossier de configuration explicite
+# explicit configuration folder
 agent_defibrillator --config-dir ~/.config/agent_defibrillator
 ```
 
-Le mode HTTP n'accepte qu'une adresse locale (pas d'authentification) et
-refuse les requêtes de navigateur (en-tête `Origin`). Les traces ne sont
-écrites que dans des fichiers (`traces/`), jamais sur la console.
+HTTP mode accepts only a local address (no authentication) and rejects
+browser requests (`Origin` header). Traces are written only to files
+(`traces/`), never to the console.
 
-Exemple de déclaration côté Claude Code :
+Declaring it in Claude Code:
 
 ```bash
-claude mcp add --scope user agent_defibrillator -- /chemin/vers/agent_defibrillator
+claude mcp add --scope user agent_defibrillator -- /path/to/agent_defibrillator
 ```
 
-## Outils MCP
+## MCP tools
 
-| outil | rôle |
+| tool | role |
 |---|---|
-| `guide` | explication détaillée : concepts, placeholders, démarche |
-| `session_list` | sessions réveillables (clé, application, répertoire, description) |
-| `session_discover` | sessions trouvées sur la machine par application (`application` optionnel) : sessions Claude ouvertes, threads Codex récents (`sessionId`, répertoire, nom, état, clés déjà déclarées) |
-| `session_declare` / `session_remove` | déclarer ou retirer une session |
-| `application_list` | applications et leur commande de reprise (lecture seule) |
-| `pulse` | réveil **détaché** (recommandé) |
-| `pulse_wait` | réveil et **attente** de la fin de la session (déconseillé : quota de tokens) |
+| `guide` | detailed explanation: concepts, placeholders, workflow |
+| `session_list` | wakeable sessions (key, application, folder, description) |
+| `session_discover` | sessions found on the machine per application (optional `application`): open Claude sessions, recent Codex threads (`sessionId`, folder, name, state, keys already declared) |
+| `session_declare` / `session_remove` | declare or remove a session |
+| `application_list` | applications and their resume command (read only) |
+| `pulse` | **detached** wake (recommended) |
+| `pulse_wait` | wake and **wait** for the session to finish (discouraged: token quota) |
 
-`pulse` et `pulse_wait` n'acceptent que `key` (session à réveiller), `from`
-(clé déclarée de l'appelant) et, pour `pulse_wait`, `timeoutSecs`.
+`pulse` and `pulse_wait` accept only `key` (session to wake), `from`
+(mandatory, the caller's declared key) and, for `pulse_wait`, `timeoutSecs`.
 
 ## Configuration
 
-Fichier `defibrillator.json` dans le dossier de configuration
-(défaut : `$XDG_CONFIG_HOME/agent_defibrillator` ou `~/.config/agent_defibrillator`),
-éditable à la main ; les sessions sont aussi déclarables via MCP, les
-applications **uniquement** dans ce fichier :
+`defibrillator.json` file in the configuration folder
+(default: `$XDG_CONFIG_HOME/agent_defibrillator` or `~/.config/agent_defibrillator`),
+editable by hand; sessions can also be declared through MCP or `./defib`,
+applications **only** in this file:
 
 ```json
 {
@@ -121,9 +124,9 @@ applications **uniquement** dans ce fichier :
 	"sessions": {
 		"projet1-agent": {
 			"application": "codex",
-			"sessionId": "<identifiant de la session codex>",
-			"cwd": "/home/moi/projets/projet1",
-			"description": "agent principal de projet1",
+			"sessionId": "<codex session identifier>",
+			"cwd": "/home/me/projects/projet1",
+			"description": "main agent of projet1",
 			"enabled": true
 		}
 	},
@@ -135,23 +138,21 @@ applications **uniquement** dans ce fichier :
 }
 ```
 
-Placeholders utilisables dans `args` : `{sessionId}`, `{message}` (le message
-de réveil `pulse/wakeMessage`), `{cwd}`, `{key}`, `{from}` ; `{{` et `}}` pour
-des accolades littérales. La commande est lancée **sans shell**, dans le
-répertoire `cwd` de la session. Un `sessionId` est un identifiant
-(alphanumérique, `-`, `_`, `.`, `:`, sans `-` initial) : il ne peut pas
-injecter d'option.
+Placeholders usable in `args`: `{sessionId}`, `{message}` (the wake message
+`pulse/wakeMessage`), `{cwd}`, `{key}`, `{from}`; `{{` and `}}` for literal
+braces. The command runs **without a shell**, in the session's `cwd`. A
+`sessionId` is an identifier (alphanumeric, `-`, `_`, `.`, `:`, no leading
+`-`): it cannot inject an option.
 
-Le message de réveil reçu porte en plus l'heure du réveil (Claude Code ignore
-un message identique au précédent du même expéditeur).
+The received wake message also carries the wake time (Claude Code ignores a
+message identical to the previous one from the same sender).
 
-Les applications `claude-code` et `codex` sont préréglées à la première
-exécution. Pour le repli de Claude Code en mode non interactif, ajouter si
-besoin un `--permission-mode` dans `args`. Si `claude` n'est pas dans le `PATH`
-du serveur (installation via Claude Desktop seule), mettre son chemin complet
-dans `command` ou vider `args`.
+The `claude-code` and `codex` applications are preset on first run. For the
+non-interactive Claude Code fallback, add a `--permission-mode` to `args` if
+needed. If `claude` is not in the server's `PATH` (installed through Claude
+Desktop only), put its full path in `command` or empty `args`.
 
-Autres dossiers :
+Other folders:
 
-- `pulses/` : sortie de chaque `pulse` détaché (`<clé>_<horodatage>.log`) ;
-- `traces/` : traces Htrace du serveur.
+- `pulses/`: output of each detached `pulse` (`<key>_<timestamp>.log`);
+- `traces/`: server traces (Htrace).

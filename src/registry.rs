@@ -132,16 +132,11 @@ impl Registry
 		return self.section_get(SESSIONS);
 	}
 
-	/// Session and application to wake; `from`, when given, must be a declared session key.
-	pub fn pulseTarget_get(
-		&self,
-		key: &str,
-		from: Option<&str>,
-	) -> Result<(Session, Application), String>
+	/// Session and application to wake; `from` must be a declared session key.
+	pub fn pulseTarget_get(&self, key: &str, from: &str) -> Result<(Session, Application), String>
 	{
 		let mut sessions = self.sessions_get()?;
-		if let Some(from) = from
-			&& !sessions.contains_key(from)
+		if !sessions.contains_key(from)
 		{
 			return Err(format!(
 				"`from` « {} » n'est pas une session déclarée (voir session_list / session_declare)",

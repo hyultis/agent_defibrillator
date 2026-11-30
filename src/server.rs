@@ -17,7 +17,7 @@ const INSTRUCTIONS: &str = "agent_defibrillator réveille une autre session d'ag
 
 Démarche guidée :
 1. `session_list` : sessions réveillables (`session_discover` liste les sessions trouvées sur la machine — Claude ouvertes, threads Codex récents — pour les déclarer), chacune identifiée par une clé explicite unique (ex. `projet1-agent`).
-2. `pulse` : réveille une session en arrière-plan (recommandé). Renseigner `from` avec ta propre clé déclarée, pour que l'agent réveillé sache qui le réveille et puisse te réveiller en retour.
+2. `pulse` : réveille une session en arrière-plan (recommandé). `from` (obligatoire) : ta propre clé déclarée, pour que l'agent réveillé sache qui le réveille et puisse te réveiller en retour.
 3. `pulse_wait` : réveille et attend la fin de la session réveillée. Déconseillé : bloque l'appel et consomme le quota de tokens des deux sessions.
 
 Déclaration : `application_list` (applications et commandes de reprise, définies uniquement dans le fichier de configuration), puis `session_declare` (clé → application + identifiant de session + répertoire). `guide` détaille tout cela.";
@@ -53,9 +53,8 @@ struct PulseParams
 {
 	/// Key of the session to wake (see `session_list`).
 	key: String,
-	/// Your own declared session key (see `session_list`), so the woken agent knows who woke it and can wake you back.
-	#[serde(default)]
-	from: Option<String>,
+	/// Required: your own declared session key (see `session_list`), so the woken agent knows who woke it and can wake you back.
+	from: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -64,9 +63,8 @@ struct PulseWaitParams
 {
 	/// Key of the session to wake (see `session_list`).
 	key: String,
-	/// Your own declared session key (see `session_list`), so the woken agent knows who woke it and can wake you back.
-	#[serde(default)]
-	from: Option<String>,
+	/// Required: your own declared session key (see `session_list`), so the woken agent knows who woke it and can wake you back.
+	from: String,
 	/// Maximum wait in seconds (capped by the server configuration).
 	#[serde(default)]
 	timeoutSecs: Option<u64>,
@@ -209,16 +207,14 @@ impl DefibrillatorServer
 	#[tool]
 	async fn pulse(&self, Parameters(params): Parameters<PulseParams>) -> Result<String, String>
 	{
-		let (session, application) = self
-			.registry
-			.pulseTarget_get(&params.key, params.from.as_deref())?;
+		let (session, application) = self.registry.pulseTarget_get(&params.key, &params.from)?;
 		return self
 			.launcher
 			.pulse(&PulseRequest {
 				key: &params.key,
 				session: &session,
 				application: &application,
-				from: params.from.as_deref(),
+				from: &params.from,
 			})
 			.await;
 	}
@@ -230,14 +226,12 @@ impl DefibrillatorServer
 		Parameters(params): Parameters<PulseWaitParams>,
 	) -> Result<String, String>
 	{
-		let (session, application) = self
-			.registry
-			.pulseTarget_get(&params.key, params.from.as_deref())?;
+		let (session, application) = self.registry.pulseTarget_get(&params.key, &params.from)?;
 		let request = PulseRequest {
 			key: &params.key,
 			session: &session,
 			application: &application,
-			from: params.from.as_deref(),
+			from: &params.from,
 		};
 		return self.launcher.pulse_wait(&request, params.timeoutSecs).await;
 	}

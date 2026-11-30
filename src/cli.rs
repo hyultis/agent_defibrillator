@@ -20,9 +20,11 @@ pub const USAGE: &str = "commandes (sans commande : serveur MCP) :
   session <app> add [nom_partiel]          déclare une session trouvée (interactif)
   session <app> declare <clé> <sessionId> <cwd> [description]
   session <app> remove|disable|enable <clé>
-  sessions                                 toutes les sessions déclarées
-  pulse <clé> [--from <clé>]                       réveil détaché
-  pulse-wait <clé> [--from <clé>] [--timeout <s>]  réveil et attente
+  keys list [nom_partiel]                  toutes les clés déclarées, toutes applications
+  keys remove|disable|enable <clé>
+  pulse <clé> --from <ta_clé>                       réveil détaché
+  pulse-wait <clé> --from <ta_clé> [--timeout <s>]  réveil et attente
+                                           (--from : clé déclarée de l'appelant, obligatoire)
   doctor                                   vérifie configuration, sessions, démon codex
                                            et commandes de repli
   config                                   fichier de configuration et son contenu";
@@ -40,7 +42,11 @@ pub async fn run(
 		["config"] => config_show(registry),
 		["doctor"] => doctor(registry).await,
 		["applist"] => applications_show(registry),
-		["sessions"] => sessions_show(registry),
+		["keys", "list", filter @ ..] => keys_show(registry, &filter.join(" ")),
+		["keys", action @ ("remove" | "disable" | "enable"), key] =>
+		{
+			key_change(registry, None, action, key)
+		}
 		["session", application, command @ ..] =>
 		{
 			let target = ApplicationTarget::get(registry, application)?;
@@ -52,24 +58,9 @@ pub async fn run(
 				{
 					target.declare(key, sessionId, cwd, &description.join(" "))
 				}
-				["remove", key] =>
+				[action @ ("remove" | "disable" | "enable"), key] =>
 				{
-					registry.sessionOf_get(application, key)?;
-					registry.session_remove(key)?;
-					println!("Session « {} » supprimée.", key);
-					Ok(())
-				}
-				[action @ ("disable" | "enable"), key] =>
-				{
-					registry.sessionOf_get(application, key)?;
-					let enabled = *action == "enable";
-					registry.session_enabledSet(key, enabled)?;
-					println!(
-						"Session « {} » {}.",
-						key,
-						if enabled { "activée" } else { "désactivée" }
-					);
-					Ok(())
+					key_change(registry, Some(application), action, key)
 				}
 				_ => Err(format!(
 					"commande de session inconnue « {} »\n\n{}",
@@ -117,7 +108,7 @@ pub async fn run(
 
 struct PulseOptions<'a>
 {
-	from: Option<&'a str>,
+	from: &'a str,
 	timeoutSecs: Option<u64>,
 }
 
@@ -125,22 +116,20 @@ impl<'a> PulseOptions<'a>
 {
 	fn parse(options: &[&'a str], withTimeout: bool) -> Result<PulseOptions<'a>, String>
 	{
-		let mut parsed = PulseOptions {
-			from: None,
-			timeoutSecs: None,
-		};
+		let mut from = None;
+		let mut timeoutSecs = None;
 		let mut options = options.iter();
 		while let Some(option) = options.next()
 		{
 			match *option
 			{
-				"--from" => parsed.from = Some(options.next().ok_or("--from attend une clé")?),
+				"--from" => from = Some(options.next().ok_or("--from attend une clé")?),
 				"--timeout" if withTimeout =>
 				{
 					let value = options
 						.next()
 						.ok_or("--timeout attend un nombre de secondes")?;
-					parsed.timeoutSecs = Some(
+					timeoutSecs = Some(
 						value
 							.parse()
 							.map_err(|_| format!("--timeout invalide « {} »", value))?,
@@ -149,7 +138,9 @@ impl<'a> PulseOptions<'a>
 				other => return Err(format!("option inconnue « {} »", other)),
 			}
 		}
-		return Ok(parsed);
+		let from =
+			from.ok_or("--from <ta_clé> obligatoire : ta propre clé déclarée (voir `keys list`)")?;
+		return Ok(PulseOptions { from, timeoutSecs });
 	}
 }
 
@@ -470,12 +461,74 @@ fn applications_show(registry: &Registry) -> Result<(), String>
 	return Ok(());
 }
 
-fn sessions_show(registry: &Registry) -> Result<(), String>
+/// `remove`, `disable` or `enable` a declared key; with `application`, the key must belong to it.
+fn key_change(
+	registry: &Registry,
+	application: Option<&str>,
+	action: &str,
+	key: &str,
+) -> Result<(), String>
 {
-	let sessions = registry.sessions_get()?;
+	match application
+	{
+		Some(application) =>
+		{
+			registry.sessionOf_get(application, key)?;
+		}
+		None if !registry.sessions_get()?.contains_key(key) =>
+		{
+			return Err(format!("clé « {} » inconnue (voir `keys list`)", key));
+		}
+		None =>
+		{}
+	}
+	if action == "remove"
+	{
+		registry.session_remove(key)?;
+		println!("Session « {} » supprimée.", key);
+		return Ok(());
+	}
+	let enabled = action == "enable";
+	registry.session_enabledSet(key, enabled)?;
+	println!(
+		"Session « {} » {}.",
+		key,
+		if enabled { "activée" } else { "désactivée" }
+	);
+	return Ok(());
+}
+
+fn keys_show(registry: &Registry, filter: &str) -> Result<(), String>
+{
+	let sessions: Vec<(String, Session)> = registry
+		.sessions_get()?
+		.into_iter()
+		.filter(|(key, session)| {
+			filter_matches(
+				filter,
+				&[
+					key,
+					&session.application,
+					&session.description,
+					&session.cwd,
+					&session.sessionId,
+				],
+			)
+		})
+		.collect();
 	if sessions.is_empty()
 	{
-		println!("Aucune session déclarée (voir `session <app> add`).");
+		println!(
+			"Aucune clé déclarée{} (voir `session <app> add`).",
+			if filter.is_empty()
+			{
+				String::new()
+			}
+			else
+			{
+				format!(" pour « {} »", filter)
+			}
+		);
 	}
 	for (key, session) in sessions
 	{
