@@ -1,0 +1,16 @@
+[package]
+name = "agent_defibrillator"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+Hconfig = "3"
+Htrace = "3"
+axum = "0.8.9"
+futures-util = "0.3.34"
+rmcp = { version = "3.12", features = ["server", "transport-io", "transport-streamable-http-server", "macros"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+time = { version = "0.3.55", features = ["formatting", "macros"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }

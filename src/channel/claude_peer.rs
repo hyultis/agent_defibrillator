@@ -1,0 +1,234 @@
+//! Wakes an open Claude Code session (CLI or Claude Desktop) through its local
+//! messaging socket, the same channel Claude Code sessions use between themselves.
+//!
+//! Each running session publishes `<claude dir>/sessions/<pid>.json` (session id,
+//! cwd, status, `messagingSocketPath`, `peerProtocol`) and a 0600 key file
+//! `<pid>.<sha256(socket)>.key` holding a `peerToken`. A message is two JSON lines:
+//! `{"type":"auth","token":…}` then `{"type":"user","message":{"content":…},"session_id":…}`.
+//! The receiving session wraps it as a message from another Claude session.
+//! Undocumented protocol (observed on Claude Code 2.1.x, `peerProtocol` 1).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
+
+const PEER_PROTOCOL: u64 = 1;
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const STATUS_POLL: Duration = Duration::from_secs(1);
+
+/// A running Claude Code session, read from its registry record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaudeLiveSession
+{
+	pub pid: u32,
+	pub sessionId: String,
+	#[serde(default)]
+	pub cwd: String,
+	#[serde(default)]
+	pub name: Option<String>,
+	/// `busy` or `idle`.
+	#[serde(default)]
+	pub status: Option<String>,
+	/// `claude-desktop`, `cli`…
+	#[serde(default)]
+	pub entrypoint: Option<String>,
+	#[serde(default, skip_serializing)]
+	procStart: Option<String>,
+	#[serde(default, skip_serializing)]
+	messagingSocketPath: Option<String>,
+	#[serde(default, skip_serializing)]
+	peerProtocol: Option<u64>,
+	#[serde(default, skip_serializing)]
+	statusUpdatedAt: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct PeerKey
+{
+	peerToken: String,
+}
+
+impl ClaudeLiveSession
+{
+	/// Open sessions that can receive a message (live process, messaging socket).
+	pub fn all_get() -> Vec<ClaudeLiveSession>
+	{
+		let Some(dir) = sessionsDir_get()
+		else
+		{
+			return Vec::new();
+		};
+		let Ok(entries) = std::fs::read_dir(&dir)
+		else
+		{
+			return Vec::new();
+		};
+		let mut sessions: Vec<ClaudeLiveSession> = entries
+			.flatten()
+			.filter_map(|entry| {
+				let name = entry.file_name().into_string().ok()?;
+				let pid = name.strip_suffix(".json")?.parse::<u32>().ok()?;
+				return Self::record_read(&dir, pid);
+			})
+			.filter(|session| session.messagingSocketPath.is_some() && session.isAlive())
+			.collect();
+		sessions.sort_by(|a, b| a.cwd.cmp(&b.cwd).then(a.pid.cmp(&b.pid)));
+		return sessions;
+	}
+
+	/// The open session with this id, if any.
+	pub fn find(sessionId: &str) -> Option<ClaudeLiveSession>
+	{
+		return Self::all_get()
+			.into_iter()
+			.find(|session| session.sessionId == sessionId);
+	}
+
+	fn record_read(dir: &Path, pid: u32) -> Option<ClaudeLiveSession>
+	{
+		let text = std::fs::read_to_string(dir.join(format!("{}.json", pid))).ok()?;
+		let session: ClaudeLiveSession = serde_json::from_str(&text).ok()?;
+		return (session.pid == pid).then_some(session);
+	}
+
+	/// Same process still running (pid not recycled): compares the recorded start time
+	/// with field 22 of `/proc/<pid>/stat`.
+	fn isAlive(&self) -> bool
+	{
+		let Some(recorded) = &self.procStart
+		else
+		{
+			return Path::new(&format!("/proc/{}", self.pid)).exists();
+		};
+		let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", self.pid))
+		else
+		{
+			return false;
+		};
+		// the command name (field 2) may contain spaces: fields after the last ')' start at field 3
+		let Some((_, rest)) = stat.rsplit_once(')')
+		else
+		{
+			return false;
+		};
+		return rest.split_whitespace().nth(19) == Some(recorded.as_str());
+	}
+
+	/// Sends `message` as a peer message; the session processes it as soon as it is idle.
+	pub async fn wake(&self, message: &str) -> Result<(), String>
+	{
+		if self.peerProtocol != Some(PEER_PROTOCOL)
+		{
+			return Err(format!(
+				"session Claude pid {} : protocole de messagerie {:?} non pris en charge (attendu {})",
+				self.pid, self.peerProtocol, PEER_PROTOCOL
+			));
+		}
+		let socketPath = self
+			.messagingSocketPath
+			.as_deref()
+			.ok_or_else(|| format!("session Claude pid {} sans socket de messagerie", self.pid))?;
+
+		let mut payload = String::new();
+		if let Some(token) = self.peerToken_get()
+		{
+			payload.push_str(&serde_json::json!({ "type": "auth", "token": token }).to_string());
+			payload.push('\n');
+		}
+		let line = serde_json::json!({
+			"type": "user",
+			"message": { "content": message },
+			"session_id": self.sessionId,
+			"from": "agent_defibrillator",
+			"priority": "next",
+		});
+		payload.push_str(&line.to_string());
+		payload.push('\n');
+
+		let send = async {
+			let mut stream = UnixStream::connect(socketPath).await?;
+			stream.write_all(payload.as_bytes()).await?;
+			stream.shutdown().await?;
+			return Ok::<(), std::io::Error>(());
+		};
+		return match tokio::time::timeout(SEND_TIMEOUT, send).await
+		{
+			Ok(Ok(())) => Ok(()),
+			Ok(Err(err)) => Err(format!("envoi sur {} impossible : {}", socketPath, err)),
+			Err(_) => Err(format!("envoi sur {} : délai dépassé", socketPath)),
+		};
+	}
+
+	/// Token of `<pid>.<64 hex>.key` next to the record. Without it the message is sent
+	/// unauthenticated, which Claude Code accepts on Linux and macOS.
+	fn peerToken_get(&self) -> Option<String>
+	{
+		let dir = sessionsDir_get()?;
+		let prefix = format!("{}.", self.pid);
+		for entry in std::fs::read_dir(&dir).ok()?.flatten()
+		{
+			let Ok(name) = entry.file_name().into_string()
+			else
+			{
+				continue;
+			};
+			let Some(hash) = name
+				.strip_prefix(&prefix)
+				.and_then(|rest| rest.strip_suffix(".key"))
+			else
+			{
+				continue;
+			};
+			if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit())
+			{
+				continue;
+			}
+			let key: PeerKey =
+				serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok()?;
+			let valid =
+				key.peerToken.len() == 32 && key.peerToken.chars().all(|c| c.is_ascii_hexdigit());
+			return valid.then_some(key.peerToken);
+		}
+		return None;
+	}
+
+	/// Waits until the session reports `idle` after `sinceMs` (unix milliseconds), i.e.
+	/// its turn triggered by the wake ended. No output: this channel does not carry the answer.
+	pub async fn turnEnd_wait(&self, sinceMs: f64) -> Result<(), String>
+	{
+		let dir = sessionsDir_get().ok_or("dossier des sessions Claude introuvable")?;
+		loop
+		{
+			tokio::time::sleep(STATUS_POLL).await;
+			let Some(current) = Self::record_read(&dir, self.pid)
+				.filter(|current| current.sessionId == self.sessionId && current.isAlive())
+			else
+			{
+				return Err(format!("la session Claude pid {} s'est fermée", self.pid));
+			};
+			let idleSince = current.status.as_deref() == Some("idle")
+				&& current.statusUpdatedAt.is_some_and(|at| at > sinceMs);
+			if idleSince
+			{
+				return Ok(());
+			}
+		}
+	}
+}
+
+/// `$CLAUDE_CONFIG_DIR/sessions`, or `~/.claude/sessions`.
+fn sessionsDir_get() -> Option<PathBuf>
+{
+	if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
+	{
+		return Some(PathBuf::from(dir).join("sessions"));
+	}
+	return Some(
+		PathBuf::from(std::env::var_os("HOME")?)
+			.join(".claude")
+			.join("sessions"),
+	);
+}

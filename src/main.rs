@@ -1,0 +1,212 @@
+#![allow(non_snake_case)]
+#![allow(clippy::needless_return)]
+
+mod application;
+mod channel;
+mod pulse;
+mod registry;
+mod server;
+mod session;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use htrace::components::context::Context;
+use htrace::components::level::Level;
+use htrace::htracer::HTracer;
+use htrace::modules::file::File;
+use htrace::modules::file_config::FileConfig;
+use htrace::{HTrace, HTraceError};
+use rmcp::ServiceExt;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+
+use crate::pulse::PulseLauncher;
+use crate::registry::Registry;
+use crate::server::DefibrillatorServer;
+
+const USAGE: &str = "agent_defibrillator — serveur MCP pour réveiller des sessions d'agent
+
+usage : agent_defibrillator [--config-dir <dossier>] [--http <adresse:port>]
+
+  --config-dir <dossier>  dossier de configuration (défaut : $XDG_CONFIG_HOME/agent_defibrillator
+                          ou ~/.config/agent_defibrillator)
+  --http <adresse:port>   sert le MCP en HTTP streamable sur <adresse:port>/mcp
+                          (ex. 127.0.0.1:7878) au lieu de stdio
+  -h, --help              affiche cette aide";
+
+/// Command line options.
+struct Args
+{
+	configDir: PathBuf,
+	http: Option<SocketAddr>,
+}
+
+impl Args
+{
+	fn parse() -> Result<Args, String>
+	{
+		let mut configDir = None;
+		let mut http = None;
+		let mut args = std::env::args().skip(1);
+		while let Some(arg) = args.next()
+		{
+			match arg.as_str()
+			{
+				"--config-dir" =>
+				{
+					let value = args.next().ok_or("--config-dir attend un dossier")?;
+					configDir = Some(PathBuf::from(value));
+				}
+				"--http" =>
+				{
+					let value = args.next().ok_or("--http attend une adresse:port")?;
+					let addr = value.parse::<SocketAddr>().map_err(|err| {
+						format!("adresse --http invalide « {} » : {}", value, err)
+					})?;
+					http = Some(addr);
+				}
+				"-h" | "--help" =>
+				{
+					println!("{}", USAGE);
+					std::process::exit(0);
+				}
+				other => return Err(format!("argument inconnu « {} »\n\n{}", other, USAGE)),
+			}
+		}
+
+		let configDir = match configDir
+		{
+			Some(dir) => dir,
+			None => Self::configDir_default()?,
+		};
+		return Ok(Args { configDir, http });
+	}
+
+	fn configDir_default() -> Result<PathBuf, String>
+	{
+		if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+		{
+			return Ok(PathBuf::from(xdg).join("agent_defibrillator"));
+		}
+		let home = std::env::var_os("HOME")
+			.ok_or("ni XDG_CONFIG_HOME ni HOME ne sont définis : utiliser --config-dir")?;
+		return Ok(PathBuf::from(home)
+			.join(".config")
+			.join("agent_defibrillator"));
+	}
+}
+
+/// File traces only: the Htrace console module writes on stdout, which carries
+/// the protocol in stdio mode.
+fn traces_init(configDir: &Path) -> Result<(), String>
+{
+	let mut context = Context::default();
+	let file = File::new(FileConfig {
+		path: configDir.join("traces").to_string_lossy().into_owned(),
+		byThreadId: false,
+		forceInOneFile: Some("agent_defibrillator".to_string()),
+		purgeAfterDays: Some(14),
+		..Default::default()
+	})
+	.map_err(|err| format!("impossible d'initialiser les traces fichier : {:?}", err))?;
+	context.module_add("file", file);
+	context.level_setMin(Some(Level::NORMAL));
+	HTracer::globalContext_set(context)
+		.map_err(|err| format!("impossible d'installer le contexte Htrace : {:?}", err))?;
+	return Ok(());
+}
+
+async fn serve_stdio(server: DefibrillatorServer) -> Result<(), String>
+{
+	HTrace!("serveur MCP prêt en stdio");
+	let running = server
+		.serve(rmcp::transport::stdio())
+		.await
+		.map_err(|err| format!("échec de l'initialisation MCP stdio : {}", err))?;
+	running
+		.waiting()
+		.await
+		.map_err(|err| format!("arrêt anormal du serveur stdio : {}", err))?;
+	return Ok(());
+}
+
+async fn serve_http(server: DefibrillatorServer, addr: SocketAddr) -> Result<(), String>
+{
+	// No authentication and tools that declare then run commands: stay local.
+	// rmcp already rejects non loopback `Host` headers (DNS rebinding); browser
+	// requests (any `Origin`) are refused too.
+	if !addr.ip().is_loopback()
+	{
+		return Err(format!(
+			"--http {} refusé : seule une adresse locale (127.0.0.1, ::1) est acceptée, le serveur n'a pas d'authentification",
+			addr
+		));
+	}
+
+	let service: StreamableHttpService<DefibrillatorServer, LocalSessionManager> =
+		StreamableHttpService::new(
+			move || Ok(server.clone()),
+			Default::default(),
+			StreamableHttpServerConfig::default().enforce_origin_validation(),
+		);
+	let router = axum::Router::new().nest_service("/mcp", service);
+	let listener = tokio::net::TcpListener::bind(addr)
+		.await
+		.map_err(|err| format!("impossible d'écouter sur {} : {}", addr, err))?;
+
+	HTrace!((Level::NOTICE) "serveur MCP prêt sur http://{}/mcp", addr);
+	axum::serve(listener, router)
+		.with_graceful_shutdown(async {
+			let _ = tokio::signal::ctrl_c().await;
+		})
+		.await
+		.map_err(|err| format!("arrêt anormal du serveur HTTP : {}", err))?;
+	return Ok(());
+}
+
+async fn run(args: Args) -> Result<(), String>
+{
+	let registry = Arc::new(Registry::new(&args.configDir)?);
+	let launcher = Arc::new(PulseLauncher::new(
+		args.configDir.join("pulses"),
+		registry.pulseSettings_get(),
+	)?);
+	let server = DefibrillatorServer::new(registry, launcher);
+
+	return match args.http
+	{
+		Some(addr) => serve_http(server, addr).await,
+		None => serve_stdio(server).await,
+	};
+}
+
+#[tokio::main]
+async fn main()
+{
+	let args = match Args::parse()
+	{
+		Ok(args) => args,
+		Err(err) =>
+		{
+			eprintln!("{}", err);
+			std::process::exit(2);
+		}
+	};
+
+	if let Err(err) = traces_init(&args.configDir)
+	{
+		eprintln!("{}", err);
+		std::process::exit(1);
+	}
+
+	let result = run(args).await;
+	HTraceError!((Level::NOTICEDERR) "agent_defibrillator s'arrête sur erreur : {}", result);
+	let _ = HTracer::shutdown();
+	if let Err(err) = result
+	{
+		eprintln!("{}", err);
+		std::process::exit(1);
+	}
+}
