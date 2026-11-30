@@ -3,6 +3,7 @@
 
 mod application;
 mod channel;
+mod cli;
 mod pulse;
 mod registry;
 mod server;
@@ -29,6 +30,7 @@ use crate::server::DefibrillatorServer;
 const USAGE: &str = "agent_defibrillator — serveur MCP pour réveiller des sessions d'agent
 
 usage : agent_defibrillator [--config-dir <dossier>] [--http <adresse:port>]
+        agent_defibrillator [--config-dir <dossier>] <commande>
 
   --config-dir <dossier>  dossier de configuration (défaut : $XDG_CONFIG_HOME/agent_defibrillator
                           ou ~/.config/agent_defibrillator)
@@ -41,6 +43,8 @@ struct Args
 {
 	configDir: PathBuf,
 	http: Option<SocketAddr>,
+	/// Command line command (see `cli::USAGE`); empty: MCP server.
+	command: Vec<String>,
 }
 
 impl Args
@@ -49,6 +53,7 @@ impl Args
 	{
 		let mut configDir = None;
 		let mut http = None;
+		let mut command = Vec::new();
 		let mut args = std::env::args().skip(1);
 		while let Some(arg) = args.next()
 		{
@@ -67,12 +72,21 @@ impl Args
 					})?;
 					http = Some(addr);
 				}
-				"-h" | "--help" =>
+				"-h" | "--help" | "help" =>
 				{
-					println!("{}", USAGE);
+					println!("{}\n\n{}", USAGE, cli::USAGE);
 					std::process::exit(0);
 				}
-				other => return Err(format!("argument inconnu « {} »\n\n{}", other, USAGE)),
+				other if other.starts_with('-') =>
+				{
+					return Err(format!("argument inconnu « {} »\n\n{}", other, USAGE));
+				}
+				_ =>
+				{
+					// the command and all its own words and options
+					command.push(arg);
+					command.extend(args.by_ref());
+				}
 			}
 		}
 
@@ -81,7 +95,15 @@ impl Args
 			Some(dir) => dir,
 			None => Self::configDir_default()?,
 		};
-		return Ok(Args { configDir, http });
+		if http.is_some() && !command.is_empty()
+		{
+			return Err("--http ne s'utilise qu'en mode serveur, sans commande".to_string());
+		}
+		return Ok(Args {
+			configDir,
+			http,
+			command,
+		});
 	}
 
 	fn configDir_default() -> Result<PathBuf, String>
@@ -173,6 +195,10 @@ async fn run(args: Args) -> Result<(), String>
 		args.configDir.join("pulses"),
 		registry.pulseSettings_get(),
 	)?);
+	if !args.command.is_empty()
+	{
+		return cli::run(&registry, &launcher, &args.command).await;
+	}
 	let server = DefibrillatorServer::new(registry, launcher);
 
 	return match args.http

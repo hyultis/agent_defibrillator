@@ -8,7 +8,7 @@ use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
-use crate::application::{Application, PLACEHOLDERS};
+use crate::application::PLACEHOLDERS;
 use crate::channel::claude_peer::ClaudeLiveSession;
 use crate::pulse::{PulseLauncher, PulseRequest};
 use crate::registry::Registry;
@@ -82,34 +82,6 @@ impl DefibrillatorServer
 			launcher,
 			tool_router: Self::tool_router(),
 		};
-	}
-
-	/// Session and application to wake; `from`, when given, must be a declared session key.
-	fn target_get(&self, key: &str, from: Option<&str>) -> Result<(Session, Application), String>
-	{
-		let mut sessions = self.registry.sessions_get()?;
-		if let Some(from) = from
-			&& !sessions.contains_key(from)
-		{
-			return Err(format!(
-				"`from` « {} » n'est pas une session déclarée (voir session_list / session_declare)",
-				from
-			));
-		}
-		let session = sessions
-			.remove(key)
-			.ok_or_else(|| format!("session « {} » inconnue (voir session_list)", key))?;
-		let application = self
-			.registry
-			.applications_get()?
-			.remove(&session.application)
-			.ok_or_else(|| {
-				format!(
-					"la session « {} » utilise l'application « {} » qui n'est plus déclarée",
-					key, session.application
-				)
-			})?;
-		return Ok((session, application));
 	}
 }
 
@@ -202,7 +174,9 @@ impl DefibrillatorServer
 	#[tool]
 	async fn pulse(&self, Parameters(params): Parameters<PulseParams>) -> Result<String, String>
 	{
-		let (session, application) = self.target_get(&params.key, params.from.as_deref())?;
+		let (session, application) = self
+			.registry
+			.pulseTarget_get(&params.key, params.from.as_deref())?;
 		return self
 			.launcher
 			.pulse(&PulseRequest {
@@ -221,7 +195,9 @@ impl DefibrillatorServer
 		Parameters(params): Parameters<PulseWaitParams>,
 	) -> Result<String, String>
 	{
-		let (session, application) = self.target_get(&params.key, params.from.as_deref())?;
+		let (session, application) = self
+			.registry
+			.pulseTarget_get(&params.key, params.from.as_deref())?;
 		let request = PulseRequest {
 			key: &params.key,
 			session: &session,

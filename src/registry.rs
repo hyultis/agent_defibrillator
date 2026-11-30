@@ -90,6 +90,17 @@ impl Registry
 		return Ok(());
 	}
 
+	/// Path of the configuration file.
+	pub fn filePath_get(&self) -> String
+	{
+		return self
+			.config
+			.read()
+			.unwrap_or_else(PoisonError::into_inner)
+			.file_path()
+			.to_string();
+	}
+
 	pub fn pulseSettings_get(&self) -> PulseSettings
 	{
 		let config = self.config.read().unwrap_or_else(PoisonError::into_inner);
@@ -119,6 +130,37 @@ impl Registry
 	pub fn sessions_get(&self) -> Result<BTreeMap<String, Session>, String>
 	{
 		return self.section_get(SESSIONS);
+	}
+
+	/// Session and application to wake; `from`, when given, must be a declared session key.
+	pub fn pulseTarget_get(
+		&self,
+		key: &str,
+		from: Option<&str>,
+	) -> Result<(Session, Application), String>
+	{
+		let mut sessions = self.sessions_get()?;
+		if let Some(from) = from
+			&& !sessions.contains_key(from)
+		{
+			return Err(format!(
+				"`from` « {} » n'est pas une session déclarée (voir session_list / session_declare)",
+				from
+			));
+		}
+		let session = sessions
+			.remove(key)
+			.ok_or_else(|| format!("session « {} » inconnue (voir session_list)", key))?;
+		let application = self
+			.applications_get()?
+			.remove(&session.application)
+			.ok_or_else(|| {
+				format!(
+					"la session « {} » utilise l'application « {} » qui n'est plus déclarée",
+					key, session.application
+				)
+			})?;
+		return Ok((session, application));
 	}
 
 	pub fn session_set(&self, key: &str, session: &Session) -> Result<(), String>

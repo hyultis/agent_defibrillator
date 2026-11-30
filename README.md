@@ -42,6 +42,25 @@ Avec `pulse_wait` :
 cargo build --release
 ```
 
+## Configuration et tests en ligne de commande
+
+Le script `./defib` (à la racine) compile le binaire si besoin et lance une
+commande, sans client MCP :
+
+```bash
+./defib                 # aide
+./defib doctor          # vérifie config, sessions Claude ouvertes, démon codex, commandes de repli
+./defib session add     # déclare une session Claude ouverte (choix interactif)
+./defib session list
+./defib pulse <clé> --from <clé>
+./defib pulse-wait <clé> --timeout 60
+```
+
+Autres commandes : `config`, `app list`, `session discover`,
+`session declare <clé> <application> <sessionId> <cwd> [description]`,
+`session remove <clé>`. Option globale `--config-dir <dossier>` avant la
+commande (ex. `./defib --config-dir /tmp/test doctor`).
+
 ## Lancement
 
 ```bash

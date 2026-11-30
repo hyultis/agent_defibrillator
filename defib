@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Configuration et tests d'agent_defibrillator en ligne de commande.
+# Compile le binaire (release) si besoin, puis lance la commande demandée.
+#   ./defib            aide
+#   ./defib doctor     vérification complète
+#   ./defib session add
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN="$ROOT/target/release/agent_defibrillator"
+
+cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml"
+
+# sans argument, le binaire démarrerait le serveur MCP stdio : afficher l'aide
+if [ "$#" -eq 0 ]; then
+	exec "$BIN" --help
+fi
+exec "$BIN" "$@"
