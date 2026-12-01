@@ -48,11 +48,10 @@ It builds the release binary, then for the current user:
   serving MCP on `http://127.0.0.1:8766/mcp` (Bearer token required);
 - declares the server in the MCP clients found, with a backup
   (`*.bak-defib-<timestamp>`) of each modified file:
-  - Claude Code / Claude Desktop Code tab: user scope, HTTP (through the
-    `claude` CLI, or the one bundled with Claude Desktop);
-  - Codex: `[mcp_servers.agent_defibrillator]` in `~/.codex/config.toml`, HTTP;
-  - Claude Desktop chat: `claude_desktop_config.json`, stdio (that file only
-    takes stdio servers).
+  - Claude Code and Claude Desktop: user scope entry in `~/.claude.json`,
+    HTTP (through the `claude` CLI, or the one bundled with Claude Desktop);
+    Claude Desktop lists it as a "Web" server;
+  - Codex: `[mcp_servers.agent_defibrillator]` in `~/.codex/config.toml`, HTTP.
 
 Options: `--port <n>`, `--no-service`. Running it again updates everything
 (binary, service, client entries) and keeps the token and the configuration.

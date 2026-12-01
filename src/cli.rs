@@ -31,7 +31,7 @@ pub const USAGE: &str = "commandes (sans commande : serveur MCP) :
   install [--port <n>] [--no-service]      installe pour l'utilisateur : binaire et lien `defib`
                                            dans ~/.local/bin, service systemd HTTP local avec
                                            jeton (port 8766 par défaut), déclaration dans
-                                           Claude Code, Codex et Claude Desktop
+                                           Claude Code / Claude Desktop et Codex
   uninstall                                retire service, binaire et déclarations (garde la
                                            configuration)";
 

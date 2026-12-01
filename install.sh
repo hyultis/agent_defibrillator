@@ -3,7 +3,7 @@
 #   - compile en release ;
 #   - binaire et commande `defib` dans ~/.local/bin ;
 #   - service systemd utilisateur (MCP HTTP local sur 127.0.0.1:8766, jeton Bearer) ;
-#   - déclaration dans Claude Code / Claude Desktop et Codex.
+#   - déclaration dans Claude Code / Claude Desktop (~/.claude.json) et Codex.
 # Options transmises à `install` : --port <n>, --no-service.
 # Désinstallation : defib uninstall
 set -euo pipefail

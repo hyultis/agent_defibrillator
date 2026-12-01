@@ -1,7 +1,7 @@
 //! Installation on the user account: binary in `~/.local/bin` (plus the `defib`
 //! link), systemd user service serving the MCP over local HTTP with a Bearer token,
-//! and declaration of the server in the MCP clients found (Claude Code / Claude
-//! Desktop Code tab, Codex, Claude Desktop chat). `uninstall` undoes it all but the
+//! and declaration of the server in the MCP clients found (Claude Code, whose user
+//! entries Claude Desktop also loads, and Codex). `uninstall` undoes it all but the
 //! configuration folder.
 
 use std::io::Read;
@@ -145,7 +145,6 @@ pub async fn install(configDir: &Path, options: &InstallOptions) -> Result<(), S
 	for result in [
 		claudeCode_declare(&layout, &url, &token),
 		codex_declare(&layout, &url, &token),
-		claudeDesktop_declare(&layout),
 	]
 	{
 		match result
@@ -190,11 +189,7 @@ pub fn uninstall(configDir: &Path) -> Result<(), String>
 		println!("[ok] service {} arrêté et supprimé", SERVICE_NAME);
 	}
 
-	for result in [
-		claudeCode_remove(&layout),
-		jsonEntry_remove(&claudeDesktop_configPath(&layout)),
-		codex_remove(&layout),
-	]
+	for result in [claudeCode_remove(&layout), codex_remove(&layout)]
 	{
 		match result
 		{
@@ -545,7 +540,7 @@ fn claudeCode_declare(layout: &Layout, url: &str, token: &str) -> Result<String,
 		)
 		.map_err(|err| format!("Claude Code : `claude mcp add-json` a échoué : {}", err))?;
 		return Ok(format!(
-			"[ok] Claude Code / Claude Desktop (Code) : déclaré en HTTP (via {})",
+			"[ok] Claude Code / Claude Desktop : déclaré en HTTP (via {})",
 			cli.display()
 		));
 	}
@@ -574,34 +569,6 @@ fn claudeCode_remove(layout: &Layout) -> Result<Option<String>, String>
 		.map(|_| "[ok] Claude Code : déclaration retirée".to_string()));
 	}
 	return jsonEntry_remove(&layout.home.join(".claude.json"));
-}
-
-fn claudeDesktop_configPath(layout: &Layout) -> PathBuf
-{
-	return layout
-		.home
-		.join(".config")
-		.join("Claude")
-		.join("claude_desktop_config.json");
-}
-
-/// Chat tab of Claude Desktop: its configuration only takes stdio servers.
-fn claudeDesktop_declare(layout: &Layout) -> Result<String, String>
-{
-	let path = claudeDesktop_configPath(layout);
-	if !path.parent().is_some_and(Path::is_dir)
-	{
-		return Ok("[--] Claude Desktop (chat) : non trouvé".to_string());
-	}
-	jsonEntry_set(
-		&path,
-		json!({ "command": layout.binary.to_string_lossy(), "args": ["--config-dir", layout.configDir.to_string_lossy()] }),
-		false,
-	)?;
-	return Ok(format!(
-		"[ok] Claude Desktop (chat) : déclaré en stdio dans {}",
-		path.display()
-	));
 }
 
 fn codexHome_get(layout: &Layout) -> PathBuf
