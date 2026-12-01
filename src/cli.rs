@@ -27,12 +27,19 @@ pub const USAGE: &str = "commandes (sans commande : serveur MCP) :
                                            (--from : clé déclarée de l'appelant, obligatoire)
   doctor                                   vérifie configuration, sessions, démon codex
                                            et commandes de repli
-  config                                   fichier de configuration et son contenu";
+  config                                   fichier de configuration et son contenu
+  install [--port <n>] [--no-service]      installe pour l'utilisateur : binaire et lien `defib`
+                                           dans ~/.local/bin, service systemd HTTP local avec
+                                           jeton (port 8766 par défaut), déclaration dans
+                                           Claude Code, Codex et Claude Desktop
+  uninstall                                retire service, binaire et déclarations (garde la
+                                           configuration)";
 
 /// Runs one command; `words` are the command line words after the global options.
 pub async fn run(
 	registry: &Registry,
 	launcher: &PulseLauncher,
+	configDir: &Path,
 	words: &[String],
 ) -> Result<(), String>
 {
@@ -40,7 +47,12 @@ pub async fn run(
 	return match words.as_slice()
 	{
 		["config"] => config_show(registry),
-		["doctor"] => doctor(registry).await,
+		["doctor"] => doctor(registry, configDir).await,
+		["install", options @ ..] =>
+		{
+			crate::install::install(configDir, &install_optionsParse(options)?).await
+		}
+		["uninstall"] => crate::install::uninstall(configDir),
 		["applist"] => applications_show(registry),
 		["keys", "list", filter @ ..] => keys_show(registry, &filter.join(" ")),
 		["keys", action @ ("remove" | "disable" | "enable"), key] =>
@@ -572,7 +584,34 @@ fn prompt(question: &str, default: Option<&str>) -> Result<String, String>
 }
 
 /// Checks everything a pulse depends on and prints one line per check.
-async fn doctor(registry: &Registry) -> Result<(), String>
+fn install_optionsParse(options: &[&str]) -> Result<crate::install::InstallOptions, String>
+{
+	let mut parsed = crate::install::InstallOptions {
+		port: crate::install::PORT_DEFAULT,
+		service: true,
+	};
+	let mut options = options.iter();
+	while let Some(option) = options.next()
+	{
+		match *option
+		{
+			"--port" =>
+			{
+				let value = options.next().ok_or("--port attend un numéro de port")?;
+				parsed.port = value
+					.parse()
+					.ok()
+					.filter(|port| *port > 0)
+					.ok_or_else(|| format!("--port invalide « {} »", value))?;
+			}
+			"--no-service" => parsed.service = false,
+			other => return Err(format!("option inconnue « {} »", other)),
+		}
+	}
+	return Ok(parsed);
+}
+
+async fn doctor(registry: &Registry, configDir: &Path) -> Result<(), String>
 {
 	let mut problems = 0;
 	let mut report = |ok: bool, line: String| {
@@ -584,6 +623,10 @@ async fn doctor(registry: &Registry) -> Result<(), String>
 	};
 
 	report(true, format!("configuration : {}", registry.filePath_get()));
+	for (ok, line) in crate::install::doctor_get(configDir)
+	{
+		report(ok, line);
+	}
 	let applications = registry.applications_get()?;
 	let sessions = registry.sessions_get()?;
 	report(

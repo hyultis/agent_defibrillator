@@ -34,11 +34,34 @@ With `pulse_wait`:
 - `claude-peer`: waits until the session is idle again, with no answer (it
   replies through its own means).
 
-## Build
+## Installation
 
 ```bash
-cargo build --release
+./install.sh
 ```
+
+It builds the release binary, then for the current user:
+
+- installs `agent_defibrillator` and the `defib` command in `~/.local/bin`;
+- creates the HTTP token `~/.config/agent_defibrillator/http-token` (mode 0600);
+- installs and starts the systemd user service `agent-defibrillator.service`,
+  serving MCP on `http://127.0.0.1:8766/mcp` (Bearer token required);
+- declares the server in the MCP clients found, with a backup
+  (`*.bak-defib-<timestamp>`) of each modified file:
+  - Claude Code / Claude Desktop Code tab: user scope, HTTP (through the
+    `claude` CLI, or the one bundled with Claude Desktop);
+  - Codex: `[mcp_servers.agent_defibrillator]` in `~/.codex/config.toml`, HTTP;
+  - Claude Desktop chat: `claude_desktop_config.json`, stdio (that file only
+    takes stdio servers).
+
+Options: `--port <n>`, `--no-service`. Running it again updates everything
+(binary, service, client entries) and keeps the token and the configuration.
+
+Then restart Claude Desktop, Codex and the sessions already open: a session
+loads its MCP servers only when it starts. Check with `defib doctor`.
+
+Uninstall: `defib uninstall` (service, binary, client entries; the
+configuration folder is kept).
 
 ## Command line configuration and tests
 
@@ -79,18 +102,19 @@ interactive). Global option `--config-dir <folder>` before the command
 # stdio (default): the MCP client launches the binary
 agent_defibrillator
 
-# streamable HTTP: a resident server, on http://127.0.0.1:7878/mcp
-agent_defibrillator --http 127.0.0.1:7878
+# streamable HTTP: a resident server, on http://127.0.0.1:8766/mcp
+agent_defibrillator --http 127.0.0.1:8766
 
 # explicit configuration folder
 agent_defibrillator --config-dir ~/.config/agent_defibrillator
 ```
 
-HTTP mode accepts only a local address (no authentication) and rejects
-browser requests (`Origin` header). Traces are written only to files
+HTTP mode accepts only a local address, requires the Bearer token of
+`<configuration folder>/http-token` (created if missing) in the
+`Authorization` header, and rejects browser requests (`Origin` header). Traces are written only to files
 (`traces/`), never to the console.
 
-Declaring it in Claude Code:
+Manual declaration in Claude Code (stdio), without `install.sh`:
 
 ```bash
 claude mcp add --scope user agent_defibrillator -- /path/to/agent_defibrillator
