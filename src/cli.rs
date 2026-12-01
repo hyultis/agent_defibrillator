@@ -6,154 +6,159 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::application::Application;
+use crate::args::{Command, KeysAction, SessionAction, Switch};
 use crate::channel::claude_peer::ClaudeLiveSession;
 use crate::channel::codex_app_server::CodexAppServer;
 use crate::channel::{Channel, DiscoveredSession};
 use crate::pulse::{PulseLauncher, PulseRequest};
-use crate::registry::Registry;
+use crate::registry::{RegisterRequest, Registered, Registry};
 use crate::session::Session;
 
-pub const USAGE: &str = "commandes (sans commande : serveur MCP) :
-  applist                                  applications accessibles et leur canal
-  session <app> list [nom_partiel]         sessions de l'application : déclarées et
-                                           trouvées sur la machine (non déclarées)
-  session <app> add [nom_partiel]          déclare une session trouvée (interactif)
-  session <app> declare <clé> <sessionId> <cwd> [description]
-  session <app> remove|disable|enable <clé>
-  keys list [nom_partiel]                  toutes les clés déclarées, toutes applications
-  keys remove|disable|enable <clé>
-  pulse <clé> --from <ta_clé>                       réveil détaché
-  pulse-wait <clé> --from <ta_clé> [--timeout <s>]  réveil et attente
-                                           (--from : clé déclarée de l'appelant, obligatoire)
-  doctor                                   vérifie configuration, sessions, démon codex
-                                           et commandes de repli
-  config                                   fichier de configuration et son contenu
-  install [--port <n>] [--no-service]      installe pour l'utilisateur : binaire et lien `defib`
-                                           dans ~/.local/bin, service systemd HTTP local avec
-                                           jeton (port 8766 par défaut), déclaration dans
-                                           Claude Code / Claude Desktop et Codex
-  uninstall                                retire service, binaire et déclarations (garde la
-                                           configuration)";
-
-/// Runs one command; `words` are the command line words after the global options.
+/// Runs one command line command.
 pub async fn run(
 	registry: &Registry,
 	launcher: &PulseLauncher,
 	configDir: &Path,
-	words: &[String],
+	command: Command,
 ) -> Result<(), String>
 {
-	let words: Vec<&str> = words.iter().map(String::as_str).collect();
-	return match words.as_slice()
+	return match command
 	{
-		["config"] => config_show(registry),
-		["doctor"] => doctor(registry, configDir).await,
-		["install", options @ ..] =>
+		Command::Config => config_show(registry),
+		Command::Doctor => doctor(registry, configDir).await,
+		Command::Install { port, noService } =>
 		{
-			crate::install::install(configDir, &install_optionsParse(options)?).await
+			let options = crate::install::InstallOptions {
+				port,
+				service: !noService,
+			};
+			crate::install::install(configDir, &options).await
 		}
-		["uninstall"] => crate::install::uninstall(configDir),
-		["applist"] => applications_show(registry),
-		["keys", "list", filter @ ..] => keys_show(registry, &filter.join(" ")),
-		["keys", action @ ("remove" | "disable" | "enable"), key] =>
+		Command::Uninstall => crate::install::uninstall(configDir),
+		Command::Applist => applications_show(registry),
+		Command::Keys { action } => match action
 		{
-			key_change(registry, None, action, key)
-		}
-		["session", application, command @ ..] =>
-		{
-			let target = ApplicationTarget::get(registry, application)?;
-			match command
+			KeysAction::List { filter } => keys_show(registry, &filter.join(" ")),
+			KeysAction::Remove { key } => key_remove(registry, None, &key),
+			KeysAction::In { key, state } => flag_set(registry, &key, Some(state), None),
+			KeysAction::Out { key, state } => flag_set(registry, &key, None, Some(state)),
+			KeysAction::Secret { key } =>
 			{
-				["list", filter @ ..] => target.list(&filter.join(" ")),
-				["add", filter @ ..] => target.add(&filter.join(" ")),
-				["declare", key, sessionId, cwd, description @ ..] =>
-				{
-					target.declare(key, sessionId, cwd, &description.join(" "))
-				}
-				[action @ ("remove" | "disable" | "enable"), key] =>
-				{
-					key_change(registry, Some(application), action, key)
-				}
-				_ => Err(format!(
-					"commande de session inconnue « {} »\n\n{}",
-					command.join(" "),
-					USAGE
-				)),
+				let secret = registry.secret_renew(&key)?;
+				println!(
+					"Nouveau secret `from` de « {} » (affiché une seule fois) :\n{}",
+					key, secret
+				);
+				Ok(())
+			}
+		},
+		Command::Session {
+			application,
+			action,
+		} =>
+		{
+			let target = ApplicationTarget::get(registry, &application)?;
+			match action
+			{
+				SessionAction::List { filter } => target.list(&filter.join(" ")),
+				SessionAction::Add { filter } => target.add(&filter.join(" ")),
+				SessionAction::Declare {
+					key,
+					sessionId,
+					cwd,
+					description,
+				} => target.declare(&key, &sessionId, &cwd, &description.join(" ")),
+				SessionAction::Register {
+					cwd,
+					key,
+					sessionId,
+					description,
+				} => session_register(
+					registry,
+					&application,
+					cwd,
+					key.as_deref(),
+					sessionId.as_deref(),
+					description.as_deref(),
+				),
+				SessionAction::Remove { key } => key_remove(registry, Some(&application), &key),
 			}
 		}
-		["pulse", key, options @ ..] =>
+		Command::Pulse { key, from } =>
 		{
-			let options = PulseOptions::parse(options, false)?;
-			let (session, application) = registry.pulseTarget_get(key, options.from)?;
+			let (session, application, caller) = registry.pulseTarget_get(&key, &from)?;
 			let request = PulseRequest {
-				key,
+				key: &key,
 				session: &session,
 				application: &application,
-				from: options.from,
+				from: &caller,
 			};
 			println!("{}", launcher.pulse(&request).await?);
 			Ok(())
 		}
-		["pulse-wait", key, options @ ..] =>
+		Command::PulseWait { key, from, timeout } =>
 		{
-			let options = PulseOptions::parse(options, true)?;
-			let (session, application) = registry.pulseTarget_get(key, options.from)?;
+			let (session, application, caller) = registry.pulseTarget_get(&key, &from)?;
 			let request = PulseRequest {
-				key,
+				key: &key,
 				session: &session,
 				application: &application,
-				from: options.from,
+				from: &caller,
 			};
-			println!(
-				"{}",
-				launcher.pulse_wait(&request, options.timeoutSecs).await?
-			);
+			println!("{}", launcher.pulse_wait(&request, timeout).await?);
 			Ok(())
 		}
-		_ => Err(format!(
-			"commande inconnue « {} »\n\n{}",
-			words.join(" "),
-			USAGE
-		)),
 	};
 }
 
-struct PulseOptions<'a>
+/// `session <app> register`: self registration of the session active in `cwd`
+/// (default: current directory).
+fn session_register(
+	registry: &Registry,
+	application: &str,
+	cwd: Option<String>,
+	key: Option<&str>,
+	sessionId: Option<&str>,
+	description: Option<&str>,
+) -> Result<(), String>
 {
-	from: &'a str,
-	timeoutSecs: Option<u64>,
+	let cwd = match cwd
+	{
+		Some(cwd) => cwd,
+		None => std::env::current_dir()
+			.map_err(|err| format!("dossier courant illisible : {}", err))?
+			.to_string_lossy()
+			.into_owned(),
+	};
+	let registered = registry.session_register(&RegisterRequest {
+		application,
+		cwd: &cwd,
+		key,
+		sessionId,
+		description,
+	})?;
+	println!("{}", registered_message(&registered));
+	return Ok(());
 }
 
-impl<'a> PulseOptions<'a>
+pub fn registered_message(registered: &Registered) -> String
 {
-	fn parse(options: &[&'a str], withTimeout: bool) -> Result<PulseOptions<'a>, String>
-	{
-		let mut from = None;
-		let mut timeoutSecs = None;
-		let mut options = options.iter();
-		while let Some(option) = options.next()
+	return format!(
+		"Session « {} » {} ({} {}, {}).\nTon secret `from` (garde-le pour toi, il prouve ton identité ; l'ancien ne marche plus) : {}\nUtilise-le comme `from` pour réveiller d'autres agents. Perdu : appelle à nouveau session_register.",
+		registered.key,
+		if registered.rebound
 		{
-			match *option
-			{
-				"--from" => from = Some(options.next().ok_or("--from attend une clé")?),
-				"--timeout" if withTimeout =>
-				{
-					let value = options
-						.next()
-						.ok_or("--timeout attend un nombre de secondes")?;
-					timeoutSecs = Some(
-						value
-							.parse()
-							.map_err(|_| format!("--timeout invalide « {} »", value))?,
-					);
-				}
-				other => return Err(format!("option inconnue « {} »", other)),
-			}
+			"re-liée à la nouvelle session"
 		}
-		let from =
-			from.ok_or("--from <ta_clé> obligatoire : ta propre clé déclarée (voir `keys list`)")?;
-		return Ok(PulseOptions { from, timeoutSecs });
-	}
+		else
+		{
+			"déclarée"
+		},
+		registered.session.application,
+		registered.session.sessionId,
+		registered.session.cwd,
+		registered.secret
+	);
 }
 
 /// One application and its sessions, for the `session <app> …` commands.
@@ -246,19 +251,7 @@ impl<'a> ApplicationTarget<'a>
 				}
 				_ => String::new(),
 			};
-			println!(
-				"  {} [{}{}]",
-				key,
-				if session.enabled
-				{
-					"activée"
-				}
-				else
-				{
-					"désactivée"
-				},
-				state
-			);
+			println!("  {} [{}{}]", key, session.flags_label().trim(), state);
 			println!("    sessionId : {}", session.sessionId);
 			println!("    dossier   : {}", session.cwd);
 			if !session.description.is_empty()
@@ -332,7 +325,7 @@ impl<'a> ApplicationTarget<'a>
 			(chosen.sessionId, chosen.cwd, chosen.name)
 		};
 
-		let key = prompt("Clé de la session", Some(&self.key_suggest(&cwd)?))?;
+		let key = prompt("Clé de la session", Some(&self.registry.key_suggest(&cwd)?))?;
 		let description = prompt("Description", Some(&nameDefault))?;
 		return self.declare(&key, &sessionId, &cwd, &description);
 	}
@@ -345,60 +338,13 @@ impl<'a> ApplicationTarget<'a>
 		description: &str,
 	) -> Result<(), String>
 	{
-		let session = Session {
-			application: self.name.clone(),
-			sessionId: sessionId.to_string(),
-			cwd: cwd.to_string(),
-			description: description.to_string(),
-			enabled: true,
-		};
-		self.registry.session_set(key, &session)?;
+		let session = Session::new(&self.name, sessionId, cwd, description);
+		let secret = self.registry.session_declare(key, &session)?;
 		println!(
-			"Session « {} » déclarée ({} {}).",
-			key, self.name, sessionId
+			"Session « {} » déclarée ({} {}).\nSecret `from` de cette session (affiché une seule fois, à donner à son agent) :\n{}",
+			key, self.name, sessionId, secret
 		);
 		return Ok(());
-	}
-
-	/// `<project dir>-agent`, restricted to key characters, suffixed if already taken.
-	fn key_suggest(&self, cwd: &str) -> Result<String, String>
-	{
-		let project = Path::new(cwd)
-			.file_name()
-			.map(|name| name.to_string_lossy().to_lowercase())
-			.unwrap_or_default();
-		let cleaned: String = project
-			.chars()
-			.map(|c| {
-				if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
-				{
-					c
-				}
-				else
-				{
-					'-'
-				}
-			})
-			.collect();
-		let cleaned = cleaned.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-		let base = if cleaned.is_empty()
-		{
-			"session-agent".to_string()
-		}
-		else
-		{
-			format!("{}-agent", cleaned)
-		};
-
-		let existing = self.registry.sessions_get()?;
-		let mut key = base.clone();
-		let mut suffix = 2;
-		while existing.contains_key(&key)
-		{
-			key = format!("{}-{}", base, suffix);
-			suffix += 1;
-		}
-		return Ok(key);
 	}
 }
 
@@ -464,48 +410,38 @@ fn applications_show(registry: &Registry) -> Result<(), String>
 			application.command,
 			application.args.join(" ")
 		);
-		if !application.description.is_empty()
-		{
-			println!("  {}", application.description);
-		}
+		println!("  {}", application.channel.description_get());
 	}
 	println!("\nSessions d'une application : ./defib session <app> list");
 	return Ok(());
 }
 
 /// `remove`, `disable` or `enable` a declared key; with `application`, the key must belong to it.
-fn key_change(
+fn key_remove(registry: &Registry, application: Option<&str>, key: &str) -> Result<(), String>
+{
+	if let Some(application) = application
+	{
+		registry.sessionOf_get(application, key)?;
+	}
+	registry.session_remove(key)?;
+	println!("Session « {} » supprimée.", key);
+	return Ok(());
+}
+
+fn flag_set(
 	registry: &Registry,
-	application: Option<&str>,
-	action: &str,
 	key: &str,
+	wakeIn: Option<Switch>,
+	wakeOut: Option<Switch>,
 ) -> Result<(), String>
 {
-	match application
-	{
-		Some(application) =>
-		{
-			registry.sessionOf_get(application, key)?;
-		}
-		None if !registry.sessions_get()?.contains_key(key) =>
-		{
-			return Err(format!("clé « {} » inconnue (voir `keys list`)", key));
-		}
-		None =>
-		{}
-	}
-	if action == "remove"
-	{
-		registry.session_remove(key)?;
-		println!("Session « {} » supprimée.", key);
-		return Ok(());
-	}
-	let enabled = action == "enable";
-	registry.session_enabledSet(key, enabled)?;
+	let on = |switch: Switch| matches!(switch, Switch::On);
+	let session = registry.flags_set(key, wakeIn.map(on), wakeOut.map(on))?;
 	println!(
-		"Session « {} » {}.",
+		"Session « {} » : IN {}, OUT {}.",
 		key,
-		if enabled { "activée" } else { "désactivée" }
+		if session.wakeIn { "on" } else { "off" },
+		if session.wakeOut { "on" } else { "off" }
 	);
 	return Ok(());
 }
@@ -545,14 +481,7 @@ fn keys_show(registry: &Registry, filter: &str) -> Result<(), String>
 			"{:<width$}  {}{}",
 			key,
 			session.application,
-			if session.enabled
-			{
-				""
-			}
-			else
-			{
-				" (désactivée)"
-			},
+			session.flags_label(),
 			width = width
 		);
 	}
@@ -584,33 +513,6 @@ fn prompt(question: &str, default: Option<&str>) -> Result<String, String>
 }
 
 /// Checks everything a pulse depends on and prints one line per check.
-fn install_optionsParse(options: &[&str]) -> Result<crate::install::InstallOptions, String>
-{
-	let mut parsed = crate::install::InstallOptions {
-		port: crate::install::PORT_DEFAULT,
-		service: true,
-	};
-	let mut options = options.iter();
-	while let Some(option) = options.next()
-	{
-		match *option
-		{
-			"--port" =>
-			{
-				let value = options.next().ok_or("--port attend un numéro de port")?;
-				parsed.port = value
-					.parse()
-					.ok()
-					.filter(|port| *port > 0)
-					.ok_or_else(|| format!("--port invalide « {} »", value))?;
-			}
-			"--no-service" => parsed.service = false,
-			other => return Err(format!("option inconnue « {} »", other)),
-		}
-	}
-	return Ok(parsed);
-}
-
 async fn doctor(registry: &Registry, configDir: &Path) -> Result<(), String>
 {
 	let mut problems = 0;

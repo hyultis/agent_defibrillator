@@ -4,7 +4,6 @@
 //! entries Claude Desktop also loads, and Codex). `uninstall` undoes it all but the
 //! configuration folder.
 
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +27,9 @@ pub fn httpToken_ensure(configDir: &Path) -> Result<String, String>
 		let token = token.trim().to_string();
 		if token.len() >= 32
 		{
+			// an existing token stays restricted to the user
+			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+				.map_err(|err| format!("droits de {} : {}", path.display(), err))?;
 			return Ok(token);
 		}
 		return Err(format!(
@@ -35,30 +37,11 @@ pub fn httpToken_ensure(configDir: &Path) -> Result<String, String>
 			path.display()
 		));
 	}
-	let mut bytes = [0u8; 32];
-	std::fs::File::open("/dev/urandom")
-		.and_then(|mut random| random.read_exact(&mut bytes))
-		.map_err(|err| format!("génération du jeton impossible : {}", err))?;
-	let token: String = bytes.iter().map(|byte| format!("{:02x}", byte)).collect();
+	let token = crate::secret::random_hex()?;
 	std::fs::create_dir_all(configDir)
 		.map_err(|err| format!("création de {} impossible : {}", configDir.display(), err))?;
 	file_write(&path, &format!("{}\n", token), 0o600)?;
 	return Ok(token);
-}
-
-/// Constant time comparison, for secrets.
-pub fn secret_eq(given: &str, expected: &str) -> bool
-{
-	let (given, expected) = (given.as_bytes(), expected.as_bytes());
-	if given.len() != expected.len()
-	{
-		return false;
-	}
-	return given
-		.iter()
-		.zip(expected)
-		.fold(0u8, |diff, (a, b)| diff | (a ^ b))
-		== 0;
 }
 
 pub struct InstallOptions
@@ -396,13 +379,22 @@ async fn service_install(layout: &Layout, port: u16) -> Result<(), String>
 	{
 		println!("[--] port du service : {} → {}", installedPort, port);
 	}
-	let path = std::env::var("PATH").unwrap_or_default();
+	// absolute entries only (a relative one would resolve in the woken session's
+	// directory), without characters systemd would interpret
+	let path = std::env::var("PATH")
+		.unwrap_or_default()
+		.split(':')
+		.filter(|entry| {
+			entry.starts_with('/') && !entry.contains(['"', '\\', '%', '$', '\n', '\r'])
+		})
+		.collect::<Vec<_>>()
+		.join(":");
 	let unit = format!(
-		"[Unit]\nDescription=agent_defibrillator : réveil de sessions d'agent (MCP HTTP local)\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=\"{}\" --config-dir \"{}\" --http 127.0.0.1:{}\nRestart=on-failure\nRestartSec=5\n# PATH de l'installation : commandes de repli (claude, codex) comme dans le shell\nEnvironment=\"PATH={}\"\n\n[Install]\nWantedBy=default.target\n",
+		"[Unit]\nDescription=agent_defibrillator : réveil de sessions d'agent (MCP HTTP local)\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=\"{}\" --config-dir \"{}\" --http 127.0.0.1:{}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=10\n# PATH de l'installation : commandes de repli (claude, codex) comme dans le shell\nEnvironment=\"PATH={}\"\n\n[Install]\nWantedBy=default.target\n",
 		layout.binary.display(),
 		layout.configDir.display(),
 		port,
-		path.replace('"', "")
+		path
 	);
 	let unitDir = layout.unit.parent().ok_or("dossier systemd invalide")?;
 	std::fs::create_dir_all(unitDir)
@@ -498,76 +490,26 @@ fn claudeCli_find(layout: &Layout) -> Option<PathBuf>
 		.filter(|file| file.is_file());
 }
 
-fn claudeCli_run(cli: &Path, layout: &Layout, args: &[&str]) -> Result<String, String>
-{
-	let output = Command::new(cli)
-		.args(args)
-		.current_dir(&layout.home)
-		.stdin(Stdio::null())
-		.output()
-		.map_err(|err| format!("{} : {}", cli.display(), err))?;
-	if !output.status.success()
-	{
-		return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-	}
-	return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-}
-
-/// User scope entry of Claude Code (also used by the Code tab of Claude Desktop).
-/// Through the `claude` CLI when found: it writes `~/.claude.json` safely while
-/// Claude runs; direct edit otherwise.
+/// User scope entry of Claude Code in `~/.claude.json` (also read by Claude Desktop).
 fn claudeCode_declare(layout: &Layout, url: &str, token: &str) -> Result<String, String>
 {
-	let entry = json!({ "type": "http", "url": url, "headers": { "Authorization": format!("Bearer {}", token) } });
-	if let Some(cli) = claudeCli_find(layout)
-	{
-		let _ = claudeCli_run(
-			&cli,
-			layout,
-			&["mcp", "remove", "--scope", "user", MCP_NAME],
-		);
-		claudeCli_run(
-			&cli,
-			layout,
-			&[
-				"mcp",
-				"add-json",
-				"--scope",
-				"user",
-				MCP_NAME,
-				&entry.to_string(),
-			],
-		)
-		.map_err(|err| format!("Claude Code : `claude mcp add-json` a échoué : {}", err))?;
-		return Ok(format!(
-			"[ok] Claude Code / Claude Desktop : déclaré en HTTP (via {})",
-			cli.display()
-		));
-	}
+	// written directly (mode 0600): passing the entry to `claude mcp add-json` would
+	// put the token on a command line, readable by other local users
 	let path = layout.home.join(".claude.json");
-	if !path.exists()
+	if !path.exists() && claudeCli_find(layout).is_none()
 	{
 		return Ok("[--] Claude Code : non trouvé (ni `claude`, ni ~/.claude.json)".to_string());
 	}
+	let entry = json!({ "type": "http", "url": url, "headers": { "Authorization": format!("Bearer {}", token) } });
 	jsonEntry_set(&path, entry, true)?;
 	return Ok(format!(
-		"[ok] Claude Code : déclaré en HTTP dans {}",
+		"[ok] Claude Code / Claude Desktop : déclaré en HTTP dans {}",
 		path.display()
 	));
 }
 
 fn claudeCode_remove(layout: &Layout) -> Result<Option<String>, String>
 {
-	if let Some(cli) = claudeCli_find(layout)
-	{
-		return Ok(claudeCli_run(
-			&cli,
-			layout,
-			&["mcp", "remove", "--scope", "user", MCP_NAME],
-		)
-		.ok()
-		.map(|_| "[ok] Claude Code : déclaration retirée".to_string()));
-	}
 	return jsonEntry_remove(&layout.home.join(".claude.json"));
 }
 
@@ -757,11 +699,46 @@ fn configFile_replace(path: &Path, content: &str, secret: bool) -> Result<(), St
 				"[year][month][day]-[hour][minute][second]"
 			))
 			.unwrap_or_default();
-		let backup = PathBuf::from(format!("{}.bak-defib-{}", path.display(), stamp));
-		std::fs::copy(&path, &backup)
-			.map_err(|err| format!("sauvegarde {} impossible : {}", backup.display(), err))?;
-		std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600))
-			.map_err(|err| format!("droits de {} : {}", backup.display(), err))?;
+		// created 0600 from the start (it may hold an older token), never overwritten
+		use std::io::Write;
+		use std::os::unix::fs::OpenOptionsExt;
+		let mut attempt = 1;
+		loop
+		{
+			let backup = match attempt
+			{
+				1 => PathBuf::from(format!("{}.bak-defib-{}", path.display(), stamp)),
+				n => PathBuf::from(format!("{}.bak-defib-{}-{}", path.display(), stamp, n)),
+			};
+			let created = std::fs::OpenOptions::new()
+				.write(true)
+				.create_new(true)
+				.mode(0o600)
+				.open(&backup);
+			match created
+			{
+				Ok(mut file) =>
+				{
+					file.write_all(previous.as_deref().unwrap_or("").as_bytes())
+						.map_err(|err| {
+							format!("sauvegarde {} impossible : {}", backup.display(), err)
+						})?;
+					break;
+				}
+				Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 =>
+				{
+					attempt += 1;
+				}
+				Err(err) =>
+				{
+					return Err(format!(
+						"sauvegarde {} impossible : {}",
+						backup.display(),
+						err
+					));
+				}
+			}
+		}
 	}
 	return file_write(&path, content, mode);
 }
@@ -790,19 +767,4 @@ fn file_write(path: &Path, content: &str, mode: u32) -> Result<(), String>
 	}
 	return std::fs::rename(&staging, path)
 		.map_err(|err| format!("remplacement de {} impossible : {}", path.display(), err));
-}
-
-#[cfg(test)]
-mod tests
-{
-	use super::*;
-
-	#[test]
-	fn secret_eq_compares_whole_value()
-	{
-		assert!(secret_eq("abcd", "abcd"));
-		assert!(!secret_eq("abce", "abcd"));
-		assert!(!secret_eq("abc", "abcd"));
-		assert!(!secret_eq("", "abcd"));
-	}
 }

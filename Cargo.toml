@@ -2,15 +2,24 @@
 name = "agent_defibrillator"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["hyultis"]
+description = "Local MCP server that lets an AI agent wake another agent's session (Claude Code, Codex)"
+readme = "README.md"
+repository = "https://github.com/hyultis/agent_defibrillator"
+keywords = ["mcp", "agent", "claude", "codex", "wake"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 Hconfig = "3"
 Htrace = "3"
 axum = "0.8.9"
+clap = { version = "4.6.10", features = ["derive"] }
 futures-util = "0.3.34"
 rmcp = { version = "3.12", features = ["server", "transport-io", "transport-streamable-http-server", "macros"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.11.3"
 time = { version = "0.3.55", features = ["formatting", "macros"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }

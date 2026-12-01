@@ -16,8 +16,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 
 const PEER_PROTOCOL: u64 = 1;
+/// Largest session record or key file read (they are a few hundred bytes).
+const RECORD_MAX: u64 = 64 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const STATUS_POLL: Duration = Duration::from_secs(1);
+const ACK_POLL: Duration = Duration::from_millis(250);
 
 /// A running Claude Code session, read from its registry record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,7 +92,7 @@ impl ClaudeLiveSession
 
 	fn record_read(dir: &Path, pid: u32) -> Option<ClaudeLiveSession>
 	{
-		let text = std::fs::read_to_string(dir.join(format!("{}.json", pid))).ok()?;
+		let text = super::text_readBounded(&dir.join(format!("{}.json", pid)), RECORD_MAX)?;
 		let session: ClaudeLiveSession = serde_json::from_str(&text).ok()?;
 		return (session.pid == pid).then_some(session);
 	}
@@ -187,12 +190,40 @@ impl ClaudeLiveSession
 				continue;
 			}
 			let key: PeerKey =
-				serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok()?;
+				serde_json::from_str(&super::text_readBounded(&entry.path(), RECORD_MAX)?).ok()?;
 			let valid =
 				key.peerToken.len() == 32 && key.peerToken.chars().all(|c| c.is_ascii_hexdigit());
 			return valid.then_some(key.peerToken);
 		}
 		return None;
+	}
+
+	/// The socket never answers: a refused message (bad token, unknown protocol) looks
+	/// like a success. An idle session that takes the message starts a turn, so its
+	/// record turns `busy` after `sinceMs` (unix milliseconds): waits for that, at most
+	/// `limit`. False: no reaction seen.
+	pub async fn wakeAck_wait(&self, sinceMs: f64, limit: Duration) -> bool
+	{
+		let Some(dir) = sessionsDir_get()
+		else
+		{
+			return false;
+		};
+		let deadline = tokio::time::Instant::now() + limit;
+		while tokio::time::Instant::now() < deadline
+		{
+			tokio::time::sleep(ACK_POLL).await;
+			let reacted = Self::record_read(&dir, self.pid).is_some_and(|current| {
+				current.sessionId == self.sessionId
+					&& current.status.as_deref() == Some("busy")
+					&& current.statusUpdatedAt.is_some_and(|at| at >= sinceMs)
+			});
+			if reacted
+			{
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/// Waits until the session reports `idle` after `sinceMs` (unix milliseconds), i.e.

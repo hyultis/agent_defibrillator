@@ -3,13 +3,21 @@
 //! (`session_meta`: cwd, parent thread). Undocumented files of Codex 0.17x.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+/// Largest part of the thread index read (it grows with every update).
+const INDEX_MAX: u64 = 64 * 1024 * 1024;
+/// Largest first rollout line read (`session_meta`, holds the base instructions).
+const META_MAX: u64 = 4 * 1024 * 1024;
+
 /// Number of most recent threads returned.
 const RECENT_MAX: usize = 40;
+
+/// A rollout written to within this delay belongs to a thread running a turn.
+const ACTIVE_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A user thread of Codex (sub-agent threads are left out).
 pub struct CodexThread
@@ -19,6 +27,8 @@ pub struct CodexThread
 	pub cwd: String,
 	/// ISO 8601 timestamp of the last update.
 	pub updatedAt: String,
+	/// Rollout written to very recently: the thread is probably running a turn.
+	pub active: bool,
 }
 
 #[derive(Deserialize)]
@@ -64,7 +74,9 @@ impl CodexThread
 
 		// the index appends a line per update: keep the last one of each thread
 		let mut latest: HashMap<String, IndexLine> = HashMap::new();
-		for line in BufReader::new(index).lines().map_while(Result::ok)
+		for line in BufReader::new(index.take(INDEX_MAX))
+			.lines()
+			.map_while(Result::ok)
 		{
 			if let Ok(entry) = serde_json::from_str::<IndexLine>(&line)
 			{
@@ -78,9 +90,8 @@ impl CodexThread
 		return entries
 			.into_iter()
 			.filter_map(|entry| {
-				let meta = rollouts
-					.get(&entry.id)
-					.and_then(|path| sessionMeta_read(path))?;
+				let rollout = rollouts.get(&entry.id)?;
+				let meta = sessionMeta_read(rollout)?;
 				if meta.parent_thread_id.is_some()
 				{
 					return None;
@@ -90,6 +101,7 @@ impl CodexThread
 					name: entry.thread_name,
 					cwd: meta.cwd,
 					updatedAt: entry.updated_at.chars().take(19).collect(),
+					active: rollout_isActive(rollout),
 				});
 			})
 			.take(RECENT_MAX)
@@ -139,10 +151,19 @@ fn rollouts_get(dir: &Path) -> HashMap<String, PathBuf>
 	return rollouts;
 }
 
+fn rollout_isActive(path: &Path) -> bool
+{
+	return std::fs::metadata(path)
+		.and_then(|meta| meta.modified())
+		.ok()
+		.and_then(|modified| modified.elapsed().ok())
+		.is_some_and(|elapsed| elapsed <= ACTIVE_WITHIN);
+}
+
 fn sessionMeta_read(path: &Path) -> Option<SessionMeta>
 {
 	let mut line = String::new();
-	BufReader::new(std::fs::File::open(path).ok()?)
+	BufReader::new(std::fs::File::open(path).ok()?.take(META_MAX))
 		.read_line(&mut line)
 		.ok()?;
 	return serde_json::from_str::<RolloutFirstLine>(&line)

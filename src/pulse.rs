@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use htrace::HTrace;
 use htrace::components::level::Level;
@@ -23,6 +23,9 @@ pub struct PulseSettings
 	pub waitTimeoutSecs: u64,
 	/// Maximum output returned by `pulse_wait`, in bytes (the end of the output is kept).
 	pub maxOutputBytes: u64,
+	/// Minimum delay between two wakes of the same session, in seconds (stops wake
+	/// loops and floods that would burn the woken agent's quota).
+	pub minIntervalSecs: u64,
 }
 
 impl Default for PulseSettings
@@ -30,9 +33,10 @@ impl Default for PulseSettings
 	fn default() -> Self
 	{
 		return PulseSettings {
-			wakeMessage: "[agent_defibrillator] Réveil demandé par la session « {from} ». Consulte ta boîte Agent Mail et traite les messages en attente.".to_string(),
+			wakeMessage: "[agent_defibrillator] Automatic wake-up requested by session \"{from}\". Carry out what your existing instructions plan for such a wake-up. Answer through the usual channel; do not wake \"{from}\" back unless explicitly asked.".to_string(),
 			waitTimeoutSecs: 600,
 			maxOutputBytes: 20_000,
+			minIntervalSecs: 30,
 		};
 	}
 }
@@ -60,7 +64,7 @@ impl PulseRequest<'_>
 			))
 			.unwrap_or_default();
 		return format!(
-			"{}\n\n(agent_defibrillator, réveil du {})",
+			"{}\n\n(agent_defibrillator, wake-up at {})",
 			wakeMessage.replace("{from}", self.from),
 			now
 		);
@@ -106,7 +110,19 @@ pub struct PulseLauncher
 	logDir: PathBuf,
 	settings: PulseSettings,
 	running: Arc<Mutex<HashSet<String>>>,
+	/// Last wake of each session (`application/sessionId`), for `minIntervalSecs`.
+	lastWake: Mutex<HashMap<String, Instant>>,
 }
+
+/// Longest wait for an idle Claude session to start a turn after a wake.
+const CLAUDE_ACK_LIMIT: Duration = Duration::from_secs(5);
+
+/// A detached command still running after this is considered started; an earlier
+/// failure is reported to the caller.
+const EARLY_EXIT_WAIT: Duration = Duration::from_secs(3);
+
+/// Pulse logs older than this are removed when the launcher starts.
+const LOG_RETENTION: Duration = Duration::from_secs(14 * 24 * 3600);
 
 impl PulseLauncher
 {
@@ -114,10 +130,12 @@ impl PulseLauncher
 	{
 		std::fs::create_dir_all(&logDir)
 			.map_err(|err| format!("impossible de créer {} : {}", logDir.display(), err))?;
+		logs_purge(&logDir);
 		return Ok(PulseLauncher {
 			logDir,
 			settings,
 			running: Default::default(),
+			lastWake: Default::default(),
 		});
 	}
 
@@ -129,33 +147,51 @@ impl PulseLauncher
 	/// Detached wake: returns as soon as the session has been reached.
 	pub async fn pulse(&self, request: &PulseRequest<'_>) -> Result<String, String>
 	{
-		let guard = self.running_acquire(request.key)?;
+		let guard = self.running_acquire(request)?;
 		cwd_check(request)?;
 		let message = request.message_get(&self.settings.wakeMessage);
 
 		match request.application.channel
 		{
-			Channel::Command => return self.command_detached(request, &message, guard, ""),
+			Channel::Command => return self.command_detached(request, &message, guard, "").await,
 			Channel::ClaudePeer =>
 			{
 				let Some(live) = ClaudeLiveSession::find(&request.session.sessionId)
 				else
 				{
 					request.fallback_check("session Claude non ouverte")?;
-					return self.command_detached(
-						request,
-						&message,
-						guard,
-						"session Claude non ouverte, relancée par la commande : ",
-					);
+					return self
+						.command_detached(
+							request,
+							&message,
+							guard,
+							"session Claude non ouverte, relancée par la commande : ",
+						)
+						.await;
 				};
+				let sentAt = millis_now() as f64;
 				live.wake(&message).await?;
 				HTrace!((Level::NOTICE) "pulse « {} » : message déposé dans la session Claude pid {}", request.key, live.pid);
+				if live.status.as_deref() != Some("idle")
+				{
+					return Ok(format!(
+						"Session « {} » occupée (pid {}) : message déposé, traité à la fin de son tour en cours (pas de confirmation possible tant qu'elle travaille).",
+						request.key, live.pid
+					));
+				}
+				if !live.wakeAck_wait(sentAt, CLAUDE_ACK_LIMIT).await
+				{
+					HTrace!((Level::WARNING) "pulse « {} » : la session Claude pid {} n'a pas réagi", request.key, live.pid);
+					return Err(format!(
+						"réveil de « {} » non confirmé : la session Claude (pid {}) n'a pas démarré de tour en {} s. Message refusé (jeton, protocole) ou session bloquée (dialogue en attente ?).",
+						request.key,
+						live.pid,
+						CLAUDE_ACK_LIMIT.as_secs()
+					));
+				}
 				return Ok(format!(
-					"Session « {} » réveillée : message déposé dans la session Claude ouverte (pid {}, statut {}).",
-					request.key,
-					live.pid,
-					live.status.as_deref().unwrap_or("inconnu")
+					"Session « {} » réveillée : la session Claude (pid {}) a démarré un tour.",
+					request.key, live.pid
 				));
 			}
 			Channel::CodexAppServer =>
@@ -164,12 +200,14 @@ impl PulseLauncher
 				else
 				{
 					request.fallback_check("démon codex app-server injoignable")?;
-					return self.command_detached(
-						request,
-						&message,
-						guard,
-						"démon codex injoignable, relancée par la commande : ",
-					);
+					return self
+						.command_detached(
+							request,
+							&message,
+							guard,
+							"démon codex injoignable, relancée par la commande : ",
+						)
+						.await;
 				};
 				let turnId = codex
 					.turn_start(&request.session.sessionId, &message)
@@ -210,7 +248,7 @@ impl PulseLauncher
 		timeoutSecs: Option<u64>,
 	) -> Result<String, String>
 	{
-		let _guard = self.running_acquire(request.key)?;
+		let _guard = self.running_acquire(request)?;
 		cwd_check(request)?;
 		let message = request.message_get(&self.settings.wakeMessage);
 		let timeoutSecs = timeoutSecs
@@ -278,9 +316,9 @@ impl PulseLauncher
 
 	/// Runs the command detached: own process group, survives this server, output in
 	/// `<logDir>/<key>_<millis>.log`. `note` prefixes the result (fallback reason).
-	fn command_detached(
+	async fn command_detached(
 		&self,
-		request: &PulseRequest,
+		request: &PulseRequest<'_>,
 		message: &str,
 		guard: RunningGuard,
 		note: &str,
@@ -307,6 +345,31 @@ impl PulseLauncher
 		})?;
 		let pid = child.id().unwrap_or(0);
 		HTrace!((Level::NOTICE) "pulse « {} » lancé (pid {}, journal {})", request.key, pid, logPath.display());
+
+		// an immediate failure (bad arguments, unknown session…) is reported now
+		if let Ok(status) = tokio::time::timeout(EARLY_EXIT_WAIT, child.wait()).await
+		{
+			let status =
+				status.map_err(|err| format!("attente de « {} » : {}", request.key, err))?;
+			HTrace!("pulse « {} » terminé : {}", request.key, status);
+			if !status.success()
+			{
+				let tail = std::fs::read(&logPath)
+					.map(|bytes| output_tail(&bytes, 2000))
+					.unwrap_or_default();
+				return Err(format!(
+					"{}réveil de « {} » échoué : la commande s'est arrêtée aussitôt ({}).\n{}",
+					note, request.key, status, tail
+				));
+			}
+			return Ok(format!(
+				"{}Session « {} » : la commande s'est terminée sans erreur ({}). Sortie dans {}.",
+				note,
+				request.key,
+				status,
+				logPath.display()
+			));
+		}
 
 		let key = request.key.to_string();
 		tokio::spawn(async move {
@@ -379,20 +442,64 @@ impl PulseLauncher
 		return Ok(stdout);
 	}
 
-	fn running_acquire(&self, key: &str) -> Result<RunningGuard, String>
+	/// Refuses a session already being woken, or woken less than `minIntervalSecs`
+	/// ago (keyed by the session itself, whatever the key used).
+	fn running_acquire(&self, request: &PulseRequest) -> Result<RunningGuard, String>
 	{
-		let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-		if !running.insert(key.to_string())
+		let target = format!(
+			"{}/{}",
+			request.session.application, request.session.sessionId
+		);
+		let minInterval = Duration::from_secs(self.settings.minIntervalSecs);
 		{
-			return Err(format!(
-				"la session « {} » est déjà en cours de réveil",
-				key
-			));
+			let mut lastWake = self.lastWake.lock().unwrap_or_else(PoisonError::into_inner);
+			lastWake.retain(|_, at| at.elapsed() < minInterval);
+			if let Some(at) = lastWake.get(&target)
+			{
+				return Err(format!(
+					"la session « {} » a déjà été réveillée il y a {} s : réveil refusé pendant encore {} s (un message déjà déposé sera lu à son prochain réveil)",
+					request.key,
+					at.elapsed().as_secs(),
+					minInterval.saturating_sub(at.elapsed()).as_secs().max(1)
+				));
+			}
+			let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+			if !running.insert(target.clone())
+			{
+				return Err(format!(
+					"la session « {} » est déjà en cours de réveil",
+					request.key
+				));
+			}
+			lastWake.insert(target.clone(), Instant::now());
 		}
 		return Ok(RunningGuard {
 			running: self.running.clone(),
-			key: key.to_string(),
+			key: target,
 		});
+	}
+}
+
+/// Removes pulse logs older than `LOG_RETENTION` (best effort).
+fn logs_purge(logDir: &Path)
+{
+	let Ok(entries) = std::fs::read_dir(logDir)
+	else
+	{
+		return;
+	};
+	for entry in entries.flatten()
+	{
+		let old = entry
+			.metadata()
+			.and_then(|meta| meta.modified())
+			.ok()
+			.and_then(|modified| modified.elapsed().ok())
+			.is_some_and(|age| age > LOG_RETENTION);
+		if old && entry.path().extension().is_some_and(|ext| ext == "log")
+		{
+			let _ = std::fs::remove_file(entry.path());
+		}
 	}
 }
 
@@ -449,4 +556,32 @@ fn output_tail(bytes: &[u8], maxBytes: usize) -> String
 		start += 1;
 	}
 	return format!("[… {} octets tronqués …]\n{}", start, &text[start..]);
+}
+
+#[cfg(test)]
+mod cooldownTests
+{
+	use super::*;
+
+	#[test]
+	fn same_session_not_woken_twice_within_interval()
+	{
+		let dir = std::env::temp_dir().join(format!("defib-pulse-{}", std::process::id()));
+		let launcher = PulseLauncher::new(dir.clone(), PulseSettings::default()).expect("launcher");
+		let application = Application::presets_get().remove("codex").expect("codex");
+		let session = Session::new("codex", "id-a", "/tmp", "");
+		let request = |key| PulseRequest {
+			key,
+			session: &session,
+			application: &application,
+			from: "bob",
+		};
+		let first = launcher.running_acquire(&request("alice"));
+		assert!(first.is_ok());
+		drop(first);
+		// finished, but too recent; another key naming the same session too
+		assert!(launcher.running_acquire(&request("alice")).is_err());
+		assert!(launcher.running_acquire(&request("alias")).is_err());
+		let _ = std::fs::remove_dir_all(&dir);
+	}
 }

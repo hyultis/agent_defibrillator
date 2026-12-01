@@ -16,6 +16,8 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::channel::codex_thread::codexHome_get;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for the answer to one request: a stuck daemon must not hold the call.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An open JSON-RPC connection to the daemon.
 pub struct CodexAppServer
@@ -150,11 +152,17 @@ impl CodexAppServer
 			&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
 		)
 		.await?;
+		let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
 		loop
 		{
-			let message = self
-				.message_read()
+			let message = tokio::time::timeout_at(deadline, self.message_read())
 				.await
+				.map_err(|_| {
+					format!(
+						"le démon codex ne répond pas à `{}` après {:?}",
+						method, REQUEST_TIMEOUT
+					)
+				})?
 				.ok_or("connexion au démon codex fermée")?;
 			// skip notifications and server requests: only our response matters here
 			if message.get("method").is_some()

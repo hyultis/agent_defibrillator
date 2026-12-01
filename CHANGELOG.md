@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.1.0 — unreleased
+
+First release, Linux only.
+
+- MCP server (stdio, or local streamable HTTP with a Bearer token) that wakes
+  another agent's session without passing it any content.
+- Wake channels: open Claude Code / Claude Desktop sessions (local peer
+  messaging), Codex threads (`codex app-server` daemon), and a configurable
+  resume command as fallback.
+- Self registration (`session_register`): an agent declares its own running
+  session and gets a private secret, used as `from` and for its own settings.
+- Per session IN / OUT flags, at most one wake every 30 s per session, no
+  self-wake, quick failure report.
+- `./install.sh`: user systemd service, token, Claude Code / Claude Desktop and
+  Codex declarations (with backups); `defib uninstall`.
+- `defib` command line for manual fixes and tests (`defib --help`).
+- ChatGPT Desktop is not supported yet
+  ([openai/codex#54683](https://github.com/openai/codex/issues/54683)).

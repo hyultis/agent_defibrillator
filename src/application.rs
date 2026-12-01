@@ -21,9 +21,6 @@ pub const PLACEHOLDERS: &[(&str, &str)] = &[
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Application
 {
-	/// Free description shown to agents.
-	#[serde(default)]
-	pub description: String,
 	/// How a session is woken: `command`, `claude-peer` or `codex-app-server`.
 	#[serde(default)]
 	pub channel: Channel,
@@ -44,16 +41,19 @@ impl Application
 		presets.insert(
 			"claude-code".to_string(),
 			Application {
-				description: "Claude Code / Claude Desktop : une session ouverte reçoit le réveil comme un message d'une autre session Claude (socket local). Session fermée : repli sur `claude --resume <id> -p <message>` (ajouter si besoin `--permission-mode` dans args, ou vider args pour interdire le repli).".to_string(),
 				channel: Channel::ClaudePeer,
 				command: "claude".to_string(),
-				args: vec!["--resume".into(), "{sessionId}".into(), "-p".into(), "{message}".into()],
+				args: vec![
+					"--resume".into(),
+					"{sessionId}".into(),
+					"-p".into(),
+					"{message}".into(),
+				],
 			},
 		);
 		presets.insert(
 			"codex".to_string(),
 			Application {
-				description: "OpenAI Codex : nouveau tour via le démon `codex app-server` (visible en direct des clients du démon). Démon injoignable : repli sur `codex exec resume <id> <message>` (vider args pour interdire le repli).".to_string(),
 				channel: Channel::CodexAppServer,
 				command: "codex".to_string(),
 				args: vec![

@@ -5,6 +5,9 @@ pub mod codex_thread;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 
+use std::io::Read;
+use std::path::Path;
+
 use crate::channel::claude_peer::ClaudeLiveSession;
 use crate::channel::codex_thread::CodexThread;
 
@@ -35,6 +38,9 @@ pub struct DiscoveredSession
 	pub name: String,
 	/// State shown to the user (ex. `idle, claude-desktop, pid 123`, last update).
 	pub detail: String,
+	/// Running a turn right now (Claude `busy`, Codex rollout written very recently):
+	/// a session registering itself is necessarily active.
+	pub active: bool,
 }
 
 impl Channel
@@ -49,6 +55,24 @@ impl Channel
 		};
 	}
 
+	/// How the channel wakes a session, shown to the user and to agents (not
+	/// configurable: it describes the code).
+	pub fn description_get(self) -> &'static str
+	{
+		return match self
+		{
+			Channel::Command => "Runs `command` + `args` (no shell) in the session's directory.",
+			Channel::ClaudePeer =>
+			{
+				"Claude Code / Claude Desktop: an open session receives the wake-up as a message from another Claude session (local socket). Closed session: falls back to `command` + `args` (empty args forbid the fallback)."
+			}
+			Channel::CodexAppServer =>
+			{
+				"OpenAI Codex: new turn through the `codex app-server` daemon, shown live in the daemon's clients. Daemon unreachable: falls back to `command` + `args` (empty args forbid the fallback)."
+			}
+		};
+	}
+
 	/// Sessions of this channel present on the machine: open Claude sessions, recent
 	/// Codex threads; none for `command`.
 	pub fn sessions_discover(self) -> Vec<DiscoveredSession>
@@ -59,6 +83,7 @@ impl Channel
 			Channel::ClaudePeer => ClaudeLiveSession::all_get()
 				.into_iter()
 				.map(|live| DiscoveredSession {
+					active: live.status.as_deref() == Some("busy"),
 					detail: format!(
 						"{}, {}, pid {}",
 						live.status.as_deref().unwrap_or("?"),
@@ -73,6 +98,7 @@ impl Channel
 			Channel::CodexAppServer => CodexThread::recent_get()
 				.into_iter()
 				.map(|thread| DiscoveredSession {
+					active: thread.active,
 					detail: format!("mis à jour {}", thread.updatedAt),
 					name: thread.name,
 					sessionId: thread.id,
@@ -81,4 +107,17 @@ impl Channel
 				.collect(),
 		};
 	}
+}
+
+/// Reads a small text file written by another program, refusing one larger than
+/// `maxBytes` (a corrupted or hostile file must not exhaust memory).
+pub fn text_readBounded(path: &Path, maxBytes: u64) -> Option<String>
+{
+	let mut text = String::new();
+	std::fs::File::open(path)
+		.ok()?
+		.take(maxBytes + 1)
+		.read_to_string(&mut text)
+		.ok()?;
+	return (text.len() as u64 <= maxBytes).then_some(text);
 }

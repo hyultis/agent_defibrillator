@@ -10,12 +10,37 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::application::Application;
+use crate::channel::DiscoveredSession;
 use crate::pulse::PulseSettings;
-use crate::session::{Session, key_validate};
+use crate::session::{KEY_MAX, Session, key_validate};
 
 const CONFIG_NAME: &str = "defibrillator";
 const APPLICATIONS: &str = "applications";
 const SESSIONS: &str = "sessions";
+
+/// Self registration of the calling agent's session (`session_register`).
+pub struct RegisterRequest<'a>
+{
+	pub application: &'a str,
+	/// Project directory of the calling agent.
+	pub cwd: &'a str,
+	/// Wanted key; default: the key already declared for this application and directory,
+	/// else `<directory>-agent`.
+	pub key: Option<&'a str>,
+	/// Own session identifier, when the agent knows it (removes any ambiguity).
+	pub sessionId: Option<&'a str>,
+	pub description: Option<&'a str>,
+}
+
+pub struct Registered
+{
+	pub key: String,
+	pub session: Session,
+	/// An existing key was re-bound to the new session.
+	pub rebound: bool,
+	/// New secret proving the caller's identity (`from`); the previous one stops working.
+	pub secret: String,
+}
 
 /// Declared applications and sessions, persisted in `<configDir>/defibrillator.json`.
 ///
@@ -32,6 +57,19 @@ impl Registry
 	{
 		std::fs::create_dir_all(configDir)
 			.map_err(|err| format!("impossible de créer {} : {}", configDir.display(), err))?;
+		// the configuration defines commands run by the server, and the folder holds
+		// the HTTP token, traces and pulse logs: user only
+		{
+			use std::os::unix::fs::PermissionsExt;
+			std::fs::set_permissions(configDir, std::fs::Permissions::from_mode(0o700))
+				.map_err(|err| format!("droits de {} : {}", configDir.display(), err))?;
+			let file = configDir.join(format!("{}.json", CONFIG_NAME));
+			if file.exists()
+			{
+				std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+					.map_err(|err| format!("droits de {} : {}", file.display(), err))?;
+			}
+		}
 		let manager = HConfigManager::singleton();
 		manager.confPath_set(configDir.to_string_lossy().into_owned());
 		manager.create::<WrapperJson>(CONFIG_NAME).map_err(|err| {
@@ -59,6 +97,23 @@ impl Registry
 			config.value_set(APPLICATIONS, json_from(&Application::presets_get())?);
 			changed = true;
 		}
+		// obsolete: application descriptions now come from the code (channel)
+		if let Some(JsonValue::Object(mut applications)) = config.value_get(APPLICATIONS)
+		{
+			let mut stripped = false;
+			for application in applications.values_mut()
+			{
+				if let JsonValue::Object(fields) = application
+				{
+					stripped |= fields.remove("description").is_some();
+				}
+			}
+			if stripped
+			{
+				config.value_set(APPLICATIONS, JsonValue::Object(applications));
+				changed = true;
+			}
+		}
 		if config.value_get(SESSIONS).is_none()
 		{
 			config.value_set(SESSIONS, JsonValue::Object(Default::default()));
@@ -73,6 +128,7 @@ impl Registry
 		for (path, value) in [
 			("pulse/waitTimeoutSecs", defaults.waitTimeoutSecs),
 			("pulse/maxOutputBytes", defaults.maxOutputBytes),
+			("pulse/minIntervalSecs", defaults.minIntervalSecs),
 		]
 		{
 			if config.value_get(path).is_none()
@@ -119,6 +175,7 @@ impl Registry
 			wakeMessage,
 			waitTimeoutSecs: number("pulse/waitTimeoutSecs", defaults.waitTimeoutSecs),
 			maxOutputBytes: number("pulse/maxOutputBytes", defaults.maxOutputBytes),
+			minIntervalSecs: number("pulse/minIntervalSecs", defaults.minIntervalSecs),
 		};
 	}
 
@@ -132,25 +189,50 @@ impl Registry
 		return self.section_get(SESSIONS);
 	}
 
-	/// Session and application to wake; `from` must be a declared session key, other
-	/// than the woken session (any agent may wake any other, never itself).
-	pub fn pulseTarget_get(&self, key: &str, from: &str) -> Result<(Session, Application), String>
+	/// The calling session, identified by the secret it received at registration
+	/// (only its hash is stored). Keys are public: a key never proves who calls.
+	pub fn caller_get(&self, secret: &str) -> Result<(String, Session), String>
 	{
-		let mut sessions = self.sessions_get()?;
-		let caller = sessions.remove(from).ok_or_else(|| {
-			format!(
-				"`from` « {} » n'est pas une session déclarée (voir session_list / session_declare)",
+		let unknown = "`from` invalide : utilise le secret `from` renvoyé par session_register (pas une clé) ; perdu ou absent : appelle session_register à nouveau".to_string();
+		if !secret.starts_with(crate::secret::SESSION_PREFIX)
+		{
+			return Err(unknown);
+		}
+		let hash = crate::secret::hash_get(secret);
+		return self
+			.sessions_get()?
+			.into_iter()
+			.find(|(_, session)| {
+				!session.secretHash.is_empty() && crate::secret::eq(&hash, &session.secretHash)
+			})
+			.ok_or(unknown);
+	}
+
+	/// Session and application to wake, and the caller's key. The caller proves its
+	/// identity with its secret; it needs OUT, the woken session IN; any session may
+	/// wake any other, never itself.
+	pub fn pulseTarget_get(
+		&self,
+		key: &str,
+		fromSecret: &str,
+	) -> Result<(Session, Application, String), String>
+	{
+		let (from, caller) = self.caller_get(fromSecret)?;
+		if !caller.wakeOut
+		{
+			return Err(format!(
+				"« {} » n'a pas le droit de réveiller d'autres sessions (OUT désactivé)",
 				from
-			)
-		})?;
+			));
+		}
 		if key == from
 		{
 			return Err(format!("« {} » ne peut pas se réveiller elle-même", key));
 		}
-		let session = sessions
+		let session = self
+			.sessions_get()?
 			.remove(key)
 			.ok_or_else(|| format!("session « {} » inconnue (voir session_list)", key))?;
-		// two keys may name the same session: still a self wake
 		if session.application == caller.application && session.sessionId == caller.sessionId
 		{
 			return Err(format!(
@@ -158,9 +240,12 @@ impl Registry
 				key, from
 			));
 		}
-		if !session.enabled
+		if !session.wakeIn
 		{
-			return Err(format!("session « {} » désactivée : réveil refusé", key));
+			return Err(format!(
+				"« {} » n'accepte pas d'être réveillée (IN désactivé)",
+				key
+			));
 		}
 		let application = self
 			.applications_get()?
@@ -171,7 +256,7 @@ impl Registry
 					key, session.application
 				)
 			})?;
-		return Ok((session, application));
+		return Ok((session, application, from));
 	}
 
 	pub fn session_set(&self, key: &str, session: &Session) -> Result<(), String>
@@ -185,7 +270,42 @@ impl Registry
 				session.application
 			));
 		}
+		if let Some((other, _)) = self.sessions_get()?.iter().find(|(other, existing)| {
+			other.as_str() != key
+				&& existing.application == session.application
+				&& existing.sessionId == session.sessionId
+		})
+		{
+			return Err(format!(
+				"cette session est déjà déclarée sous « {} » (une seule clé par session)",
+				other
+			));
+		}
 		return self.entry_set(SESSIONS, key, Some(session));
+	}
+
+	/// Declares `session` under `key` with a new secret, returned once (CLI).
+	pub fn session_declare(&self, key: &str, session: &Session) -> Result<String, String>
+	{
+		let secret = crate::secret::session_new()?;
+		let mut session = session.clone();
+		session.secretHash = crate::secret::hash_get(&secret);
+		self.session_set(key, &session)?;
+		return Ok(secret);
+	}
+
+	/// New secret for `key`, the previous one stops working.
+	pub fn secret_renew(&self, key: &str) -> Result<String, String>
+	{
+		key_validate(key)?;
+		let mut session = self
+			.sessions_get()?
+			.remove(key)
+			.ok_or_else(|| format!("session « {} » inconnue", key))?;
+		let secret = crate::secret::session_new()?;
+		session.secretHash = crate::secret::hash_get(&secret);
+		self.entry_set(SESSIONS, key, Some(&session))?;
+		return Ok(secret);
 	}
 
 	/// Session `key` of `application` (error if it belongs to another application).
@@ -205,19 +325,268 @@ impl Registry
 		return Ok(session);
 	}
 
-	pub fn session_enabledSet(&self, key: &str, enabled: bool) -> Result<(), String>
+	/// Sets the IN (may be woken) and OUT (may wake others) flags that are given.
+	pub fn flags_set(
+		&self,
+		key: &str,
+		wakeIn: Option<bool>,
+		wakeOut: Option<bool>,
+	) -> Result<Session, String>
 	{
+		key_validate(key)?;
 		let mut session = self
 			.sessions_get()?
 			.remove(key)
 			.ok_or_else(|| format!("session « {} » inconnue", key))?;
-		session.enabled = enabled;
-		return self.entry_set(SESSIONS, key, Some(&session));
+		if let Some(value) = wakeIn
+		{
+			session.wakeIn = value;
+		}
+		if let Some(value) = wakeOut
+		{
+			session.wakeOut = value;
+		}
+		self.entry_set(SESSIONS, key, Some(&session))?;
+		return Ok(session);
 	}
 
 	pub fn session_remove(&self, key: &str) -> Result<(), String>
 	{
+		key_validate(key)?;
+		if !self.sessions_get()?.contains_key(key)
+		{
+			return Err(format!("session « {} » inconnue (voir session_list)", key));
+		}
 		return self.entry_set::<Session>(SESSIONS, key, None);
+	}
+
+	/// `<project dir>-agent`, restricted to key characters, suffixed if already taken.
+	pub fn key_suggest(&self, cwd: &str) -> Result<String, String>
+	{
+		let project = Path::new(cwd)
+			.file_name()
+			.map(|name| name.to_string_lossy().to_lowercase())
+			.unwrap_or_default();
+		let cleaned: String = project
+			.chars()
+			.map(|c| {
+				if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+				{
+					c
+				}
+				else
+				{
+					'-'
+				}
+			})
+			.collect();
+		let cleaned = cleaned.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+		let base = if cleaned.is_empty()
+		{
+			"session-agent".to_string()
+		}
+		else
+		{
+			// room left for `-agent` and a `-<n>` suffix within KEY_MAX
+			let project: String = cleaned.chars().take(KEY_MAX - 10).collect();
+			format!("{}-agent", project.trim_end_matches(['-', '_', '.']))
+		};
+
+		let existing = self.sessions_get()?;
+		let mut key = base.clone();
+		let mut suffix = 2;
+		while existing.contains_key(&key)
+		{
+			key = format!("{}-{}", base, suffix);
+			suffix += 1;
+		}
+		return Ok(key);
+	}
+
+	/// Declares the calling agent's own session: found among the sessions of the
+	/// application open in `cwd` (the active one when several), or given by
+	/// `sessionId`. Re-binds the key already declared for this application and
+	/// directory, so registering again after a restart keeps the same key.
+	pub fn session_register(&self, request: &RegisterRequest) -> Result<Registered, String>
+	{
+		let application = self
+			.applications_get()?
+			.remove(request.application)
+			.ok_or_else(|| {
+				format!(
+					"application « {} » non déclarée (voir application_list)",
+					request.application
+				)
+			})?;
+		if !Path::new(request.cwd).is_absolute()
+		{
+			return Err(format!(
+				"`cwd` doit être un chemin absolu (reçu « {} »)",
+				request.cwd
+			));
+		}
+		let cwd = path_normalize(request.cwd);
+
+		let found: Option<DiscoveredSession> = match request.sessionId
+		{
+			Some(sessionId) => Some(
+				application
+					.channel
+					.sessions_discover()
+					.into_iter()
+					.find(|session| session.sessionId == sessionId)
+					.ok_or_else(|| {
+						format!(
+							"session {} introuvable sur la machine (voir session_discover)",
+							sessionId
+						)
+					})?,
+			),
+			None => Some(Self::session_pick(
+				request.application,
+				&cwd,
+				application.channel.sessions_discover(),
+			)?),
+		};
+		if let Some(found) = &found
+			&& path_normalize(&found.cwd) != cwd
+		{
+			return Err(format!(
+				"la session {} travaille dans {}, pas dans {}",
+				found.sessionId, found.cwd, cwd
+			));
+		}
+		let sessionId = match (request.sessionId, &found)
+		{
+			(Some(sessionId), _) => sessionId.to_string(),
+			(None, Some(session)) => session.sessionId.clone(),
+			(None, None) => return Err("aucune session trouvée".to_string()),
+		};
+
+		let sessions = self.sessions_get()?;
+		let sameProject: Vec<(&String, &Session)> = sessions
+			.iter()
+			.filter(|(_, session)| {
+				session.application == request.application && path_normalize(&session.cwd) == cwd
+			})
+			.collect();
+		let key = match request.key
+		{
+			Some(key) => key.to_string(),
+			None => match sameProject.as_slice()
+			{
+				[] => self.key_suggest(&cwd)?,
+				[(key, _)] => (*key).clone(),
+				several =>
+				{
+					let keys: Vec<&str> = several.iter().map(|(key, _)| key.as_str()).collect();
+					return Err(format!(
+						"plusieurs clés « {} » déjà déclarées dans {} : précise `key`",
+						keys.join(", "),
+						cwd
+					));
+				}
+			},
+		};
+
+		let previous = sessions.get(&key);
+		if let Some(previous) = previous
+			&& (previous.application != request.application || path_normalize(&previous.cwd) != cwd)
+		{
+			return Err(format!(
+				"la clé « {} » est déjà prise par une autre session ({} dans {}) : choisis une autre `key`",
+				key, previous.application, previous.cwd
+			));
+		}
+		if let Some((other, _)) = sessions.iter().find(|(other, session)| {
+			**other != key
+				&& session.application == request.application
+				&& session.sessionId == sessionId
+		})
+		{
+			return Err(format!(
+				"cette session est déjà déclarée sous « {} » (session_remove pour la renommer)",
+				other
+			));
+		}
+
+		let description = match (request.description, previous, &found)
+		{
+			(Some(description), _, _) => description.to_string(),
+			(None, Some(previous), _) => previous.description.clone(),
+			(None, None, Some(found)) => found.name.clone(),
+			(None, None, None) => String::new(),
+		};
+		let secret = crate::secret::session_new()?;
+		let session = Session {
+			application: request.application.to_string(),
+			sessionId,
+			cwd,
+			description,
+			// flags chosen before (by the user or the agent) are kept
+			wakeIn: previous.is_none_or(|previous| previous.wakeIn),
+			wakeOut: previous.is_none_or(|previous| previous.wakeOut),
+			secretHash: crate::secret::hash_get(&secret),
+		};
+		self.session_set(&key, &session)?;
+		return Ok(Registered {
+			rebound: previous.is_some_and(|previous| previous.sessionId != session.sessionId),
+			key,
+			session,
+			secret,
+		});
+	}
+
+	/// The session of `cwd` among the discovered ones: the only one, else the only
+	/// active one (the calling agent is necessarily running a turn).
+	fn session_pick(
+		application: &str,
+		cwd: &str,
+		discovered: Vec<DiscoveredSession>,
+	) -> Result<DiscoveredSession, String>
+	{
+		let mut candidates: Vec<DiscoveredSession> = discovered
+			.into_iter()
+			.filter(|session| path_normalize(&session.cwd) == cwd)
+			.collect();
+		if candidates.len() > 1
+		{
+			let active: Vec<DiscoveredSession> = candidates
+				.iter()
+				.filter(|session| session.active)
+				.cloned()
+				.collect();
+			if !active.is_empty()
+			{
+				candidates = active;
+			}
+		}
+		return match candidates.len()
+		{
+			0 => Err(format!(
+				"aucune session « {} » trouvée dans {} (voir session_discover ; sinon précise `sessionId`)",
+				application, cwd
+			)),
+			1 => Ok(candidates.remove(0)),
+			_ =>
+			{
+				let list: Vec<String> = candidates
+					.iter()
+					.map(|session| {
+						format!(
+							"- {} « {} » ({})",
+							session.sessionId, session.name, session.detail
+						)
+					})
+					.collect();
+				Err(format!(
+					"plusieurs sessions « {} » actives dans {} : précise ton `sessionId` parmi :\n{}",
+					application,
+					cwd,
+					list.join("\n")
+				))
+			}
+		};
 	}
 
 	fn section_get<T: DeserializeOwned>(&self, section: &str)
@@ -251,6 +620,8 @@ impl Registry
 		value: Option<&T>,
 	) -> Result<(), String>
 	{
+		// the key is a path segment: never `/`, `..` or empty
+		key_validate(key)?;
 		let path = format!("{}/{}", section, key);
 		let mut config = self.config.write().unwrap_or_else(PoisonError::into_inner);
 		config
@@ -274,6 +645,24 @@ impl Registry
 	}
 }
 
+/// Canonical path when it exists, else the path without trailing `/`.
+fn path_normalize(path: &str) -> String
+{
+	return std::fs::canonicalize(path)
+		.map(|path| path.to_string_lossy().into_owned())
+		.unwrap_or_else(|_| {
+			let trimmed = path.trim_end_matches('/');
+			if trimmed.is_empty()
+			{
+				"/".to_string()
+			}
+			else
+			{
+				trimmed.to_string()
+			}
+		});
+}
+
 fn json_from<T: Serialize>(value: &T) -> Result<JsonValue, String>
 {
 	let text = serde_json::to_string(value)
@@ -281,4 +670,114 @@ fn json_from<T: Serialize>(value: &T) -> Result<JsonValue, String>
 	return text
 		.parse::<JsonValue>()
 		.map_err(|err| format!("conversion JSON impossible : {}", err));
+}
+
+#[cfg(test)]
+mod tests
+{
+	use super::*;
+
+	fn session(sessionId: &str) -> Session
+	{
+		return Session::new("codex", sessionId, "/tmp", "");
+	}
+
+	// one test: the Hconfig manager is a process wide singleton
+	#[test]
+	fn registry_rules()
+	{
+		let dir = std::env::temp_dir().join(format!("defib-test-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		let registry = Registry::new(&dir).expect("registry");
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let mode = std::fs::metadata(&dir).expect("dir").permissions().mode();
+			assert_eq!(mode & 0o777, 0o700);
+		}
+
+		let alice = registry
+			.session_declare("alice", &session("id-a"))
+			.expect("alice");
+		let bob = registry
+			.session_declare("bob", &session("id-b"))
+			.expect("bob");
+		// only the hash is stored
+		let stored = std::fs::read_to_string(dir.join("defibrillator.json")).expect("config");
+		assert!(!stored.contains(&alice) && stored.contains(&crate::secret::hash_get(&alice)));
+
+		// one key per session
+		assert!(registry.session_declare("alias", &session("id-a")).is_err());
+		// keys: no path separators, bounded length
+		assert!(registry.session_declare("a/b", &session("id-c")).is_err());
+		assert!(
+			registry
+				.session_declare(&"k".repeat(KEY_MAX + 1), &session("id-c"))
+				.is_err()
+		);
+		assert!(
+			registry
+				.session_declare(&"k".repeat(KEY_MAX), &session("id-c"))
+				.is_ok()
+		);
+
+		// removal and flags never reach other paths of the configuration
+		for key in ["", "/", "alice/in", "alice/cwd", "..", "inconnue"]
+		{
+			assert!(registry.session_remove(key).is_err(), "remove « {} »", key);
+			assert!(
+				registry.flags_set(key, Some(true), None).is_err(),
+				"flags « {} »",
+				key
+			);
+		}
+		assert_eq!(registry.sessions_get().expect("sessions").len(), 3);
+
+		// identity: the secret, never the key
+		assert!(registry.pulseTarget_get("bob", &alice).is_ok());
+		assert_eq!(
+			registry.pulseTarget_get("bob", &alice).expect("pulse").2,
+			"alice"
+		);
+		assert!(registry.pulseTarget_get("bob", "alice").is_err());
+		assert!(registry.pulseTarget_get("alice", &alice).is_err());
+		assert!(registry.pulseTarget_get("alice", &bob).is_ok());
+
+		// IN / OUT
+		registry
+			.flags_set("bob", Some(false), None)
+			.expect("in off");
+		assert!(registry.pulseTarget_get("bob", &alice).is_err());
+		registry.flags_set("bob", Some(true), None).expect("in on");
+		registry
+			.flags_set("alice", None, Some(false))
+			.expect("out off");
+		assert!(registry.pulseTarget_get("bob", &alice).is_err());
+		registry
+			.flags_set("alice", None, Some(true))
+			.expect("out on");
+
+		// a renewed secret replaces the previous one
+		let renewed = registry.secret_renew("alice").expect("renew");
+		assert!(registry.pulseTarget_get("bob", &alice).is_err());
+		assert!(registry.pulseTarget_get("bob", &renewed).is_ok());
+
+		registry.session_remove("alice").expect("remove");
+		assert!(
+			!registry
+				.sessions_get()
+				.expect("sessions")
+				.contains_key("alice")
+		);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn older_enabled_flag_becomes_in()
+	{
+		let session: Session = serde_json::from_str(
+			r#"{"application":"codex","sessionId":"x","cwd":"/tmp","enabled":false}"#,
+		)
+		.expect("session");
+		assert!(!session.wakeIn && session.wakeOut && session.secretHash.is_empty());
+	}
 }

@@ -2,11 +2,13 @@
 #![allow(clippy::needless_return)]
 
 mod application;
+mod args;
 mod channel;
 mod cli;
 mod install;
 mod pulse;
 mod registry;
+mod secret;
 mod server;
 mod session;
 
@@ -25,114 +27,15 @@ use rmcp::ServiceExt;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 
+use clap::{CommandFactory, Parser};
+
+use crate::args::Args;
 use crate::pulse::PulseLauncher;
 use crate::registry::Registry;
 use crate::server::DefibrillatorServer;
 
-const USAGE: &str = "agent_defibrillator — serveur MCP pour réveiller des sessions d'agent
-
-usage : agent_defibrillator [--config-dir <dossier>] [--http <adresse:port>]
-        agent_defibrillator [--config-dir <dossier>] <commande>
-
-  --config-dir <dossier>  dossier de configuration (défaut : $XDG_CONFIG_HOME/agent_defibrillator
-                          ou ~/.config/agent_defibrillator)
-  --http <adresse:port>   sert le MCP en HTTP streamable sur <adresse:port>/mcp
-                          (ex. 127.0.0.1:8766) au lieu de stdio ; jeton Bearer exigé,
-                          lu dans <dossier de configuration>/http-token (créé si absent)
-  -h, --help              affiche cette aide";
-
-/// Command line options.
-struct Args
-{
-	configDir: PathBuf,
-	http: Option<SocketAddr>,
-	/// Command line command (see `cli::USAGE`); empty: MCP server.
-	command: Vec<String>,
-}
-
-impl Args
-{
-	fn parse() -> Result<Args, String>
-	{
-		let mut configDir = None;
-		let mut http = None;
-		let mut command = Vec::new();
-		let mut args = std::env::args().peekable();
-		// `defib` (link installed by `install`) with no argument: help, not the stdio server
-		let calledAsDefib = args.next().is_some_and(|argv0| {
-			Path::new(&argv0)
-				.file_name()
-				.is_some_and(|name| name == "defib")
-		});
-		if calledAsDefib && args.peek().is_none()
-		{
-			println!("{}\n\n{}", USAGE, cli::USAGE);
-			std::process::exit(0);
-		}
-		while let Some(arg) = args.next()
-		{
-			match arg.as_str()
-			{
-				"--config-dir" =>
-				{
-					let value = args.next().ok_or("--config-dir attend un dossier")?;
-					configDir = Some(PathBuf::from(value));
-				}
-				"--http" =>
-				{
-					let value = args.next().ok_or("--http attend une adresse:port")?;
-					let addr = value.parse::<SocketAddr>().map_err(|err| {
-						format!("adresse --http invalide « {} » : {}", value, err)
-					})?;
-					http = Some(addr);
-				}
-				"-h" | "--help" | "help" =>
-				{
-					println!("{}\n\n{}", USAGE, cli::USAGE);
-					std::process::exit(0);
-				}
-				other if other.starts_with('-') =>
-				{
-					return Err(format!("argument inconnu « {} »\n\n{}", other, USAGE));
-				}
-				_ =>
-				{
-					// the command and all its own words and options
-					command.push(arg);
-					command.extend(args.by_ref());
-				}
-			}
-		}
-
-		let configDir = match configDir
-		{
-			Some(dir) => dir,
-			None => Self::configDir_default()?,
-		};
-		if http.is_some() && !command.is_empty()
-		{
-			return Err("--http ne s'utilise qu'en mode serveur, sans commande".to_string());
-		}
-		return Ok(Args {
-			configDir,
-			http,
-			command,
-		});
-	}
-
-	pub fn configDir_default() -> Result<PathBuf, String>
-	{
-		if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
-		{
-			return Ok(PathBuf::from(xdg).join("agent_defibrillator"));
-		}
-		let home = std::env::var_os("HOME")
-			.ok_or("ni XDG_CONFIG_HOME ni HOME ne sont définis : utiliser --config-dir")?;
-		return Ok(PathBuf::from(home)
-			.join(".config")
-			.join("agent_defibrillator"));
-	}
-}
+/// Time left to pending HTTP requests once a stop is requested.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// File traces only: the Htrace console module writes on stdout, which carries
 /// the protocol in stdio mode.
@@ -205,7 +108,7 @@ async fn serve_http(
 							.get(axum::http::header::AUTHORIZATION)
 							.and_then(|value| value.to_str().ok())
 							.and_then(|value| value.strip_prefix("Bearer "))
-							.is_some_and(|given| install::secret_eq(given.trim(), &token));
+							.is_some_and(|given| secret::eq(given.trim(), &token));
 						if !authorized
 						{
 							return axum::http::StatusCode::UNAUTHORIZED.into_response();
@@ -219,10 +122,34 @@ async fn serve_http(
 		.map_err(|err| format!("impossible d'écouter sur {} : {}", addr, err))?;
 
 	HTrace!((Level::NOTICE) "serveur MCP prêt sur http://{}/mcp", addr);
-	axum::serve(listener, router)
-		.with_graceful_shutdown(shutdown_wait())
-		.await
-		.map_err(|err| format!("arrêt anormal du serveur HTTP : {}", err))?;
+	// MCP clients keep long lived streams open: a graceful shutdown alone would wait
+	// for them forever (systemd then kills after its stop timeout). Stop accepting,
+	// give pending requests SHUTDOWN_GRACE, then exit.
+	let (stopSender, stopReceiver) = tokio::sync::watch::channel(false);
+	tokio::spawn(async move {
+		shutdown_wait().await;
+		let _ = stopSender.send(true);
+	});
+	let mut graceful = stopReceiver.clone();
+	let mut forced = stopReceiver;
+	let serving = std::future::IntoFuture::into_future(
+		axum::serve(listener, router).with_graceful_shutdown(async move {
+			let _ = graceful.wait_for(|stop| *stop).await;
+		}),
+	);
+	tokio::select! {
+		result = serving =>
+		{
+			result.map_err(|err| format!("arrêt anormal du serveur HTTP : {}", err))?;
+		}
+		_ = async {
+			let _ = forced.wait_for(|stop| *stop).await;
+			tokio::time::sleep(SHUTDOWN_GRACE).await;
+		} =>
+		{
+			HTrace!((Level::NOTICE) "connexions MCP encore ouvertes : arrêt sans les attendre");
+		}
+	}
 	return Ok(());
 }
 
@@ -246,22 +173,22 @@ async fn shutdown_wait()
 	HTrace!((Level::NOTICE) "arrêt du serveur HTTP demandé");
 }
 
-async fn run(args: Args) -> Result<(), String>
+async fn run(args: Args, configDir: PathBuf) -> Result<(), String>
 {
-	let registry = Arc::new(Registry::new(&args.configDir)?);
+	let registry = Arc::new(Registry::new(&configDir)?);
 	let launcher = Arc::new(PulseLauncher::new(
-		args.configDir.join("pulses"),
+		configDir.join("pulses"),
 		registry.pulseSettings_get(),
 	)?);
-	if !args.command.is_empty()
+	if let Some(command) = args.command
 	{
-		return cli::run(&registry, &launcher, &args.configDir, &args.command).await;
+		return cli::run(&registry, &launcher, &configDir, command).await;
 	}
 	let server = DefibrillatorServer::new(registry, launcher);
 
 	return match args.http
 	{
-		Some(addr) => serve_http(server, addr, &args.configDir).await,
+		Some(addr) => serve_http(server, addr, &configDir).await,
 		None => serve_stdio(server).await,
 	};
 }
@@ -269,9 +196,30 @@ async fn run(args: Args) -> Result<(), String>
 #[tokio::main]
 async fn main()
 {
-	let args = match Args::parse()
+	let args = Args::parse();
+	if args.http.is_some() && args.command.is_some()
 	{
-		Ok(args) => args,
+		Args::command()
+			.error(
+				clap::error::ErrorKind::ArgumentConflict,
+				"--http ne s'utilise qu'en mode serveur, sans commande",
+			)
+			.exit();
+	}
+	// `defib` (link installed by `install`) with no command: help, not the stdio server
+	let calledAsDefib = std::env::args_os().next().is_some_and(|argv0| {
+		Path::new(&argv0)
+			.file_name()
+			.is_some_and(|name| name == "defib")
+	});
+	if calledAsDefib && args.command.is_none() && args.http.is_none()
+	{
+		let _ = Args::command().name("defib").print_help();
+		std::process::exit(0);
+	}
+	let configDir = match args.configDir_get()
+	{
+		Ok(dir) => dir,
 		Err(err) =>
 		{
 			eprintln!("{}", err);
@@ -279,13 +227,13 @@ async fn main()
 		}
 	};
 
-	if let Err(err) = traces_init(&args.configDir)
+	if let Err(err) = traces_init(&configDir)
 	{
 		eprintln!("{}", err);
 		std::process::exit(1);
 	}
 
-	let result = run(args).await;
+	let result = run(args, configDir).await;
 	HTraceError!((Level::NOTICEDERR) "agent_defibrillator s'arrête sur erreur : {}", result);
 	let _ = HTracer::shutdown();
 	if let Err(err) = result
