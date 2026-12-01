@@ -498,23 +498,14 @@ fn key_change(
 	return Ok(());
 }
 
+/// One line per declared key: the key, its application, and whether it is disabled.
+/// No session binding (identifier, folder): any agent may wake any other by its key.
 fn keys_show(registry: &Registry, filter: &str) -> Result<(), String>
 {
 	let sessions: Vec<(String, Session)> = registry
 		.sessions_get()?
 		.into_iter()
-		.filter(|(key, session)| {
-			filter_matches(
-				filter,
-				&[
-					key,
-					&session.application,
-					&session.description,
-					&session.cwd,
-					&session.sessionId,
-				],
-			)
-		})
+		.filter(|(key, session)| filter_matches(filter, &[key, &session.application]))
 		.collect();
 	if sessions.is_empty()
 	{
@@ -529,28 +520,29 @@ fn keys_show(registry: &Registry, filter: &str) -> Result<(), String>
 				format!(" pour « {} »", filter)
 			}
 		);
+		return Ok(());
 	}
+	let width = sessions
+		.iter()
+		.map(|(key, _)| key.chars().count())
+		.max()
+		.unwrap_or(0);
 	for (key, session) in sessions
 	{
 		println!(
-			"{} → {} {} [{}]",
+			"{:<width$}  {}{}",
 			key,
 			session.application,
-			session.sessionId,
 			if session.enabled
 			{
-				"activée"
+				""
 			}
 			else
 			{
-				"désactivée"
-			}
+				" (désactivée)"
+			},
+			width = width
 		);
-		println!("  dossier : {}", session.cwd);
-		if !session.description.is_empty()
-		{
-			println!("  {}", session.description);
-		}
 	}
 	return Ok(());
 }

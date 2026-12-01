@@ -51,7 +51,7 @@ command, without an MCP client:
 ./defib session claude-code list       # declared sessions + found, undeclared sessions
 ./defib session codex list projet1     # filtered by partial name (key, name, folder, id)
 ./defib session claude-code add        # declare a found session (interactive choice)
-./defib keys list                      # every declared key, all applications
+./defib keys list                      # every declared key and its application
 ./defib keys disable projet1-agent     # stays declared, wake refused (enable to re-enable)
 ./defib keys remove projet1-agent
 ./defib pulse projet1-agent --from projet2-agent
@@ -60,7 +60,10 @@ command, without an MCP client:
 ```
 
 `--from` is mandatory for `pulse` and `pulse-wait`: the caller's own declared
-key, so the woken agent knows who woke it.
+key, so the woken agent knows who woke it. Any declared session may wake any
+other one, never itself (same key, or two keys naming the same session).
+`keys list` shows only the keys and their application, not the session they
+are bound to.
 
 Found sessions: open Claude Code / Claude Desktop sessions (local registry),
 recent Codex threads (`~/.codex/session_index.jsonl`, sub-agents excluded).

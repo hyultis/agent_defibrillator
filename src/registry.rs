@@ -132,20 +132,32 @@ impl Registry
 		return self.section_get(SESSIONS);
 	}
 
-	/// Session and application to wake; `from` must be a declared session key.
+	/// Session and application to wake; `from` must be a declared session key, other
+	/// than the woken session (any agent may wake any other, never itself).
 	pub fn pulseTarget_get(&self, key: &str, from: &str) -> Result<(Session, Application), String>
 	{
 		let mut sessions = self.sessions_get()?;
-		if !sessions.contains_key(from)
-		{
-			return Err(format!(
+		let caller = sessions.remove(from).ok_or_else(|| {
+			format!(
 				"`from` « {} » n'est pas une session déclarée (voir session_list / session_declare)",
 				from
-			));
+			)
+		})?;
+		if key == from
+		{
+			return Err(format!("« {} » ne peut pas se réveiller elle-même", key));
 		}
 		let session = sessions
 			.remove(key)
 			.ok_or_else(|| format!("session « {} » inconnue (voir session_list)", key))?;
+		// two keys may name the same session: still a self wake
+		if session.application == caller.application && session.sessionId == caller.sessionId
+		{
+			return Err(format!(
+				"« {} » et « {} » désignent la même session : on ne peut pas se réveiller soi-même",
+				key, from
+			));
+		}
 		if !session.enabled
 		{
 			return Err(format!("session « {} » désactivée : réveil refusé", key));

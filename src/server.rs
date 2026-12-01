@@ -17,7 +17,7 @@ const INSTRUCTIONS: &str = "agent_defibrillator réveille une autre session d'ag
 
 Démarche guidée :
 1. `session_list` : sessions réveillables (`session_discover` liste les sessions trouvées sur la machine — Claude ouvertes, threads Codex récents — pour les déclarer), chacune identifiée par une clé explicite unique (ex. `projet1-agent`).
-2. `pulse` : réveille une session en arrière-plan (recommandé). `from` (obligatoire) : ta propre clé déclarée, pour que l'agent réveillé sache qui le réveille et puisse te réveiller en retour.
+2. `pulse` : réveille une session en arrière-plan (recommandé). `from` (obligatoire) : ta propre clé déclarée (on ne peut pas se réveiller soi-même), pour que l'agent réveillé sache qui le réveille et puisse te réveiller en retour.
 3. `pulse_wait` : réveille et attend la fin de la session réveillée. Déconseillé : bloque l'appel et consomme le quota de tokens des deux sessions.
 
 Déclaration : `application_list` (applications et commandes de reprise, définies uniquement dans le fichier de configuration), puis `session_declare` (clé → application + identifiant de session + répertoire). `guide` détaille tout cela.";
