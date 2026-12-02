@@ -58,7 +58,8 @@ To ask another agent something:
 
 Every agent can wake every other one, never itself, and a session is woken at
 most once every 30 s (`pulse/minIntervalSecs`). A woken agent answers by
-message and doesn't wake the caller back unless asked.
+message and doesn't wake the caller back, unless asked to or its own human
+user has stepped in since the wake-up.
 
 Each session has two flags, both on by default: **IN** (others may wake it) and
 **OUT** (it may wake others). An agent sets its own with `session_flags`; you

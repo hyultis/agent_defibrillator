@@ -21,7 +21,7 @@ Démarche :
 2. `pulse` : réveille une session en arrière-plan (recommandé) ; `key` = la session à réveiller, `from` = ton secret. Le retour dit si le réveil a échoué, sans attendre la fin du tour réveillé.
 3. `pulse_wait` : réveille et attend la fin de la session réveillée. Déconseillé : bloque l'appel et consomme le quota des deux sessions.
 
-Réveil en retour : quand tu as été réveillé, réponds par le canal du message sans réveiller l'appelant, sauf si son message ou ton utilisateur le demande explicitement.
+Réveil en retour : quand tu as été réveillé, réponds par le canal du message sans réveiller l'appelant, sauf si son message le demande explicitement ou si l'utilisateur réel de ta session est intervenu depuis le réveil (sa demande suit alors les règles habituelles).
 
 Tes réglages, avec ton secret : `session_flags` (IN / OUT), `session_remove` (retirer ta déclaration). Les autres sessions ne se gèrent que par l'utilisateur, en ligne de commande. `guide` détaille tout cela.";
 
@@ -272,7 +272,7 @@ impl DefibrillatorServer
 		));
 	}
 
-	/// Wake a session in the background and return immediately (recommended). Only wakes: the session receives the fixed wake message of the configuration, never content from the caller. Do not wake back a session that woke you unless its message or your user explicitly asks for it: answer through the message channel.
+	/// Wake a session in the background and return immediately (recommended). Only wakes: the session receives the fixed wake message of the configuration, never content from the caller. Do not wake back a session that woke you unless its message explicitly asks for it or the human user of your session has interacted with you since the wake-up: answer through the message channel.
 	#[tool]
 	async fn pulse(&self, Parameters(params): Parameters<PulseParams>) -> Result<String, String>
 	{

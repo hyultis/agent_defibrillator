@@ -14,6 +14,9 @@ use crate::channel::claude_peer::ClaudeLiveSession;
 use crate::channel::codex_app_server::CodexAppServer;
 use crate::session::Session;
 
+/// Previous default wake messages, replaced by the current default when still in use.
+pub const WAKE_MESSAGE_OLD: &[&str] = &["[agent_defibrillator] Automatic wake-up requested by session \"{from}\". Carry out what your existing instructions plan for such a wake-up. Answer through the usual channel; do not wake \"{from}\" back unless explicitly asked."];
+
 /// Wake message and limits of `pulse_wait`, stored under `pulse/` in the configuration.
 pub struct PulseSettings
 {
@@ -33,7 +36,7 @@ impl Default for PulseSettings
 	fn default() -> Self
 	{
 		return PulseSettings {
-			wakeMessage: "[agent_defibrillator] Automatic wake-up requested by session \"{from}\". Carry out what your existing instructions plan for such a wake-up. Answer through the usual channel; do not wake \"{from}\" back unless explicitly asked.".to_string(),
+			wakeMessage: "[agent_defibrillator] Automatic wake-up requested by session \"{from}\". Carry out what your existing instructions plan for such a wake-up. Answer through the usual channel; do not wake \"{from}\" back unless it explicitly asks for it or the human user of this session has interacted with you since this wake-up.".to_string(),
 			waitTimeoutSecs: 600,
 			maxOutputBytes: 20_000,
 			minIntervalSecs: 30,

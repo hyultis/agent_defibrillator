@@ -120,7 +120,11 @@ impl Registry
 			changed = true;
 		}
 		let defaults = PulseSettings::default();
-		if config.value_get("pulse/wakeMessage").is_none()
+		let wakeOutdated = matches!(
+			config.value_get("pulse/wakeMessage"),
+			Some(JsonValue::String(message)) if crate::pulse::WAKE_MESSAGE_OLD.contains(&message.as_str())
+		);
+		if config.value_get("pulse/wakeMessage").is_none() || wakeOutdated
 		{
 			config.value_set("pulse/wakeMessage", defaults.wakeMessage.clone());
 			changed = true;
