@@ -35,6 +35,7 @@ pub async fn run(
 			crate::install::install(configDir, &options).await
 		}
 		Command::Uninstall => crate::install::uninstall(configDir),
+		Command::Version => unreachable!("handled before the configuration is loaded"),
 		Command::Applist => applications_show(registry),
 		Command::Keys { action } => match action
 		{

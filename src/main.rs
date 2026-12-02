@@ -193,6 +193,19 @@ async fn run(args: Args, configDir: PathBuf) -> Result<(), String>
 	};
 }
 
+/// Text of `version`; empty git fields (build outside a checkout) are named as such.
+fn version_text() -> String
+{
+	let field = |value: &'static str, none: &'static str| if value.is_empty() { none } else { value };
+	return format!(
+		"{}\ntag    : {}\ncommit : {}{}",
+		env!("CARGO_PKG_VERSION"),
+		field(env!("DEFIB_GIT_TAG"), "aucun (commit non taggé)"),
+		field(env!("DEFIB_GIT_COMMIT"), "inconnu (compilé hors dépôt git)"),
+		if env!("DEFIB_GIT_DESCRIBE").ends_with("-dirty") { " + modifications non commitées" } else { "" }
+	);
+}
+
 #[tokio::main]
 async fn main()
 {
@@ -205,6 +218,11 @@ async fn main()
 				"--http ne s'utilise qu'en mode serveur, sans commande",
 			)
 			.exit();
+	}
+	if matches!(args.command, Some(args::Command::Version))
+	{
+		println!("{} {}", env!("CARGO_PKG_NAME"), version_text());
+		std::process::exit(0);
 	}
 	// `defib` (link installed by `install`) with no command: help, not the stdio server
 	let calledAsDefib = std::env::args_os().next().is_some_and(|argv0| {

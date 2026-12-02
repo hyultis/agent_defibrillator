@@ -16,5 +16,6 @@ First release, Linux only.
 - `./install.sh`: user systemd service, token, Claude Code / Claude Desktop and
   Codex declarations (with backups); `defib uninstall`.
 - `defib` command line for manual fixes and tests (`defib --help`).
+- `defib version`: software version, git tag and commit of the build.
 - ChatGPT Desktop is not supported yet
   ([openai/codex#54683](https://github.com/openai/codex/issues/54683)).

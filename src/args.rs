@@ -7,6 +7,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::install::PORT_DEFAULT;
 
+/// Cargo version and git state of the build (`build.rs`), for `--version`.
+const VERSION_SHORT: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("DEFIB_GIT_DESCRIBE"), ")");
+
 const ABOUT: &str = "Serveur MCP pour réveiller des sessions d'agent (Claude Code, Codex…)";
 
 const LONG_ABOUT: &str = "Serveur MCP pour réveiller des sessions d'agent (Claude Code, Codex…).
@@ -17,7 +20,7 @@ Avec une commande : configuration et tests sans client MCP.";
 #[derive(Debug, Parser)]
 #[command(
 	name = "agent_defibrillator",
-	version,
+	version = VERSION_SHORT,
 	about = ABOUT,
 	long_about = LONG_ABOUT,
 	disable_help_subcommand = true
@@ -113,6 +116,9 @@ pub enum Command
 
 	/// Retire service, binaire et déclarations des clients (garde la configuration)
 	Uninstall,
+
+	/// Version du logiciel, tag et commit git de la compilation
+	Version,
 }
 
 #[derive(Debug, Subcommand)]

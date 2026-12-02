@@ -70,6 +70,7 @@ defib keys list                        # declared keys and their flags
 defib keys in projet1-agent off        # nobody can wake projet1-agent
 defib keys out projet1-agent off       # projet1-agent can't wake anyone
 defib session codex list               # declared and found sessions
+defib version                          # version, git tag and commit of the build
 defib --help                           # every command and option
 ```
 
