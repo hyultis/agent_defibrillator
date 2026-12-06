@@ -530,6 +530,25 @@ async fn doctor(registry: &Registry, configDir: &Path) -> Result<(), String>
 	{
 		report(ok, line);
 	}
+	match registry.wakeBack_get()
+	{
+		Ok(wakeBack) => report(
+			true,
+			format!(
+				"réveil en retour (pulse/wakeBack) : {}",
+				wakeBack.unwrap_or_default().name_get()
+			),
+		),
+		Err(value) => report(
+			false,
+			format!(
+				"pulse/wakeBack « {} » inconnu, {} appliqué ; valeurs : {}",
+				value,
+				crate::pulse::WakeBack::default().name_get(),
+				crate::pulse::WakeBack::NAMES.join(", ")
+			),
+		),
+	}
 	let applications = registry.applications_get()?;
 	let sessions = registry.sessions_get()?;
 	report(

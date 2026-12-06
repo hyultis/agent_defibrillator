@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 
 use crate::application::Application;
 use crate::channel::DiscoveredSession;
-use crate::pulse::PulseSettings;
+use crate::pulse::{PulseSettings, WakeBack};
 use crate::session::{KEY_MAX, Session, key_validate};
 
 const CONFIG_NAME: &str = "defibrillator";
@@ -129,6 +129,14 @@ impl Registry
 			config.value_set("pulse/wakeMessage", defaults.wakeMessage.clone());
 			changed = true;
 		}
+		if config.value_get("pulse/wakeBack").is_none()
+		{
+			config.value_set(
+				"pulse/wakeBack",
+				JsonValue::String(defaults.wakeBack.name_get().to_string()),
+			);
+			changed = true;
+		}
 		for (path, value) in [
 			("pulse/waitTimeoutSecs", defaults.waitTimeoutSecs),
 			("pulse/maxOutputBytes", defaults.maxOutputBytes),
@@ -175,11 +183,26 @@ impl Registry
 			Some(JsonValue::String(value)) if !value.trim().is_empty() => value,
 			_ => defaults.wakeMessage,
 		};
+		// unknown value: the default (reported by `doctor`)
+		let wakeBack = self.wakeBack_get().ok().flatten().unwrap_or_default();
 		return PulseSettings {
 			wakeMessage,
+			wakeBack,
 			waitTimeoutSecs: number("pulse/waitTimeoutSecs", defaults.waitTimeoutSecs),
 			maxOutputBytes: number("pulse/maxOutputBytes", defaults.maxOutputBytes),
 			minIntervalSecs: number("pulse/minIntervalSecs", defaults.minIntervalSecs),
+		};
+	}
+
+	/// `pulse/wakeBack`: None when absent, Err with the raw value when unknown.
+	pub fn wakeBack_get(&self) -> Result<Option<WakeBack>, String>
+	{
+		let config = self.config.read().unwrap_or_else(PoisonError::into_inner);
+		return match config.value_get("pulse/wakeBack")
+		{
+			None => Ok(None),
+			Some(JsonValue::String(value)) => WakeBack::parse(&value).map(Some).ok_or(value),
+			Some(other) => Err(format!("{:?}", other)),
 		};
 	}
 

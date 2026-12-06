@@ -58,8 +58,16 @@ To ask another agent something:
 
 Every agent can wake every other one, never itself, and a session is woken at
 most once every 30 s (`pulse/minIntervalSecs`). A woken agent answers by
-message and doesn't wake the caller back, unless asked to or its own human
-user has stepped in since the wake-up.
+message; whether it may also wake the caller back is set by `pulse/wakeBack`:
+
+| `wakeBack` | the woken agent wakes its caller back |
+|---|---|
+| `NO` | never, even if asked |
+| `YES` | whenever its answer needs the caller's attention |
+| `ONLY_ASK_OR_USER` (default) | only if the caller asks for it, or once its own human user has stepped in since the wake-up |
+
+The rule is written into the wake message: the agent follows it, the server
+cannot check it.
 
 Each session has two flags, both on by default: **IN** (others may wake it) and
 **OUT** (it may wake others). An agent sets its own with `session_flags`; you
@@ -77,7 +85,7 @@ defib --help                           # every command and option
 ## Configuration
 
 `~/.config/agent_defibrillator/defibrillator.json` holds the applications (resume
-command), the declared sessions and the wake message. It contains only what is
+command), the declared sessions, the wake message and the wake-back rule. It contains only what is
 meant to be changed. `defib config` shows it.
 
 ## Security

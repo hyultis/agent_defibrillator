@@ -21,7 +21,7 @@ Démarche :
 2. `pulse` : réveille une session en arrière-plan (recommandé) ; `key` = la session à réveiller, `from` = ton secret. Le retour dit si le réveil a échoué, sans attendre la fin du tour réveillé.
 3. `pulse_wait` : réveille et attend la fin de la session réveillée. Déconseillé : bloque l'appel et consomme le quota des deux sessions.
 
-Réveil en retour : quand tu as été réveillé, réponds par le canal du message sans réveiller l'appelant, sauf si son message le demande explicitement ou si l'utilisateur réel de ta session est intervenu depuis le réveil (sa demande suit alors les règles habituelles).
+Réveil en retour : quand tu as été réveillé, réponds par le canal du message ; la dernière phrase du message de réveil dit si tu peux réveiller l'appelant en retour (réglage `pulse/wakeBack` de l'utilisateur), suis-la.
 
 Tes réglages, avec ton secret : `session_flags` (IN / OUT), `session_remove` (retirer ta déclaration). Les autres sessions ne se gèrent que par l'utilisateur, en ligne de commande. `guide` détaille tout cela.";
 
@@ -137,10 +137,12 @@ impl DefibrillatorServer
 			.map(|(name, description)| format!("- `{}` : {}", name, description))
 			.collect();
 		return format!(
-			"{}\n\nConcepts :\n- application : comment relancer une session d'un outil d'agent, définie uniquement dans le fichier de configuration. `command` est l'exécutable (lancé sans shell), `args` ses arguments avec placeholders :\n{}\n  Accolades littérales : `{{{{` et `}}}}`.\n- session : clé explicite unique → application + `sessionId` (identifiant propre à l'application, ex. l'uuid de `claude --resume`) + `cwd` (répertoire absolu du projet) + description.\n\nDéclarer sa propre session : `session_register` avec ton application et ton répertoire de projet ; le serveur trouve ta session (la seule de ce répertoire, sinon la seule active ; `sessionId` en cas d'ambiguïté), reprend la clé déjà déclarée pour ce répertoire, sinon `<répertoire>-agent`, et te renvoie un nouveau secret `from`. À appeler au début de chaque session, par exemple sur consigne du fichier d'instructions du projet (AGENTS.md, CLAUDE.md). Une session sans secret valide peut être réveillée mais ne peut réveiller personne.\n\nMessage de réveil reçu par la session (configuration `pulse/wakeMessage`) :\n{}\nLa sortie d'un `pulse` détaché est journalisée sur le serveur ; `pulse_wait` attend au plus {} s.",
+			"{}\n\nConcepts :\n- application : comment relancer une session d'un outil d'agent, définie uniquement dans le fichier de configuration. `command` est l'exécutable (lancé sans shell), `args` ses arguments avec placeholders :\n{}\n  Accolades littérales : `{{{{` et `}}}}`.\n- session : clé explicite unique → application + `sessionId` (identifiant propre à l'application, ex. l'uuid de `claude --resume`) + `cwd` (répertoire absolu du projet) + description.\n\nDéclarer sa propre session : `session_register` avec ton application et ton répertoire de projet ; le serveur trouve ta session (la seule de ce répertoire, sinon la seule active ; `sessionId` en cas d'ambiguïté), reprend la clé déjà déclarée pour ce répertoire, sinon `<répertoire>-agent`, et te renvoie un nouveau secret `from`. À appeler au début de chaque session, par exemple sur consigne du fichier d'instructions du projet (AGENTS.md, CLAUDE.md). Une session sans secret valide peut être réveillée mais ne peut réveiller personne.\n\nMessage de réveil reçu par la session (configuration `pulse/wakeMessage`, suivi de la règle de réveil en retour `pulse/wakeBack` = {}) :\n{} {}\nLa sortie d'un `pulse` détaché est journalisée sur le serveur ; `pulse_wait` attend au plus {} s.",
 			INSTRUCTIONS,
 			placeholders.join("\n"),
+			self.launcher.settings_get().wakeBack.name_get(),
 			self.launcher.settings_get().wakeMessage,
+			self.launcher.settings_get().wakeBack.sentence_get(),
 			self.launcher.settings_get().waitTimeoutSecs
 		);
 	}
@@ -272,7 +274,7 @@ impl DefibrillatorServer
 		));
 	}
 
-	/// Wake a session in the background and return immediately (recommended). Only wakes: the session receives the fixed wake message of the configuration, never content from the caller. Do not wake back a session that woke you unless its message explicitly asks for it or the human user of your session has interacted with you since the wake-up: answer through the message channel.
+	/// Wake a session in the background and return immediately (recommended). Only wakes: the session receives the fixed wake message of the configuration, never content from the caller. When a session woke you, answer through the message channel and wake it back only as the last sentence of your wake message allows.
 	#[tool]
 	async fn pulse(&self, Parameters(params): Parameters<PulseParams>) -> Result<String, String>
 	{

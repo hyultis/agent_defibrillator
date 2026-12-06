@@ -15,13 +15,71 @@ use crate::channel::codex_app_server::CodexAppServer;
 use crate::session::Session;
 
 /// Previous default wake messages, replaced by the current default when still in use.
-pub const WAKE_MESSAGE_OLD: &[&str] = &["[agent_defibrillator] Automatic wake-up requested by session \"{from}\". Carry out what your existing instructions plan for such a wake-up. Answer through the usual channel; do not wake \"{from}\" back unless explicitly asked."];
+pub const WAKE_MESSAGE_OLD: &[&str] = &[
+	"[agent_defibrillator] Automatic wake-up requested by session \"{from}\". Carry out what your existing instructions plan for such a wake-up. Answer through the usual channel; do not wake \"{from}\" back unless explicitly asked.",
+	"[agent_defibrillator] Automatic wake-up requested by session \"{from}\". Carry out what your existing instructions plan for such a wake-up. Answer through the usual channel; do not wake \"{from}\" back unless it explicitly asks for it or the human user of this session has interacted with you since this wake-up.",
+];
+
+/// Whether a woken session may wake its caller back (`pulse/wakeBack`). Told to the woken
+/// agent in the wake message: the server cannot see what its user does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WakeBack
+{
+	/// Never, even when asked.
+	No,
+	/// Freely, when the answer needs the caller's attention.
+	Yes,
+	/// Only when the caller's message asks for it, or once the human user of the woken
+	/// session has interacted with it since the wake-up.
+	#[default]
+	OnlyAskOrUser,
+}
+
+impl WakeBack
+{
+	pub const NAMES: [&str; 3] = ["NO", "YES", "ONLY_ASK_OR_USER"];
+
+	pub fn parse(value: &str) -> Option<WakeBack>
+	{
+		return match value.trim().to_ascii_uppercase().as_str()
+		{
+			"NO" => Some(WakeBack::No),
+			"YES" => Some(WakeBack::Yes),
+			"ONLY_ASK_OR_USER" => Some(WakeBack::OnlyAskOrUser),
+			_ => None,
+		};
+	}
+
+	pub fn name_get(self) -> &'static str
+	{
+		return match self
+		{
+			WakeBack::No => "NO",
+			WakeBack::Yes => "YES",
+			WakeBack::OnlyAskOrUser => "ONLY_ASK_OR_USER",
+		};
+	}
+
+	/// Sentence appended to the wake message; `{from}` is the caller key.
+	pub fn sentence_get(self) -> &'static str
+	{
+		return match self
+		{
+			WakeBack::No => "Do not wake \"{from}\" back, even if asked.",
+			WakeBack::Yes => "You may wake \"{from}\" back when your answer needs its attention.",
+			WakeBack::OnlyAskOrUser => "Do not wake \"{from}\" back unless it explicitly asks for it or the human user of this session has interacted with you since this wake-up.",
+		};
+	}
+}
 
 /// Wake message and limits of `pulse_wait`, stored under `pulse/` in the configuration.
 pub struct PulseSettings
 {
-	/// Only message ever sent to a woken session; `{from}` is replaced by the caller key.
+	/// Only message ever sent to a woken session, followed by the `wakeBack` sentence;
+	/// `{from}` is replaced by the caller key.
 	pub wakeMessage: String,
+	/// Wake-back rule told to the woken session.
+	pub wakeBack: WakeBack,
 	/// Maximum wait of `pulse_wait`, in seconds (a requested timeout is capped to it).
 	pub waitTimeoutSecs: u64,
 	/// Maximum output returned by `pulse_wait`, in bytes (the end of the output is kept).
@@ -36,7 +94,8 @@ impl Default for PulseSettings
 	fn default() -> Self
 	{
 		return PulseSettings {
-			wakeMessage: "[agent_defibrillator] Automatic wake-up requested by session \"{from}\". Carry out what your existing instructions plan for such a wake-up. Answer through the usual channel; do not wake \"{from}\" back unless it explicitly asks for it or the human user of this session has interacted with you since this wake-up.".to_string(),
+			wakeMessage: "[agent_defibrillator] Automatic wake-up requested by session \"{from}\". Carry out what your existing instructions plan for such a wake-up. Answer through the usual channel.".to_string(),
+			wakeBack: WakeBack::default(),
 			waitTimeoutSecs: 600,
 			maxOutputBytes: 20_000,
 			minIntervalSecs: 30,
@@ -59,7 +118,7 @@ impl PulseRequest<'_>
 	/// The configured wake message only: no caller content reaches the woken session.
 	/// Stamped with the wake time, so two wakes are never identical (Claude Code drops
 	/// a peer message identical to the previous one from the same sender).
-	fn message_get(&self, wakeMessage: &str) -> String
+	fn message_get(&self, settings: &PulseSettings) -> String
 	{
 		let now = time::OffsetDateTime::now_utc()
 			.format(time::macros::format_description!(
@@ -67,8 +126,9 @@ impl PulseRequest<'_>
 			))
 			.unwrap_or_default();
 		return format!(
-			"{}\n\n(agent_defibrillator, wake-up at {})",
-			wakeMessage.replace("{from}", self.from),
+			"{} {}\n\n(agent_defibrillator, wake-up at {})",
+			settings.wakeMessage.trim_end().replace("{from}", self.from),
+			settings.wakeBack.sentence_get().replace("{from}", self.from),
 			now
 		);
 	}
@@ -152,7 +212,7 @@ impl PulseLauncher
 	{
 		let guard = self.running_acquire(request)?;
 		cwd_check(request)?;
-		let message = request.message_get(&self.settings.wakeMessage);
+		let message = request.message_get(&self.settings);
 
 		match request.application.channel
 		{
@@ -253,7 +313,7 @@ impl PulseLauncher
 	{
 		let _guard = self.running_acquire(request)?;
 		cwd_check(request)?;
-		let message = request.message_get(&self.settings.wakeMessage);
+		let message = request.message_get(&self.settings);
 		let timeoutSecs = timeoutSecs
 			.unwrap_or(self.settings.waitTimeoutSecs)
 			.clamp(1, self.settings.waitTimeoutSecs);
@@ -586,5 +646,32 @@ mod cooldownTests
 		assert!(launcher.running_acquire(&request("alice")).is_err());
 		assert!(launcher.running_acquire(&request("alias")).is_err());
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+}
+
+#[cfg(test)]
+mod wakeBackTests
+{
+	use super::*;
+
+	#[test]
+	fn wake_back_names_round_trip_and_default()
+	{
+		for name in WakeBack::NAMES
+		{
+			assert_eq!(WakeBack::parse(name).map(WakeBack::name_get), Some(name));
+		}
+		assert_eq!(WakeBack::parse(" only_ask_or_user "), Some(WakeBack::OnlyAskOrUser));
+		assert_eq!(WakeBack::parse("maybe"), None);
+		assert_eq!(WakeBack::default(), WakeBack::OnlyAskOrUser);
+		assert_eq!(PulseSettings::default().wakeBack, WakeBack::OnlyAskOrUser);
+	}
+
+	#[test]
+	fn old_default_messages_carry_no_wake_back_rule()
+	{
+		// the rule now comes from `wakeBack`: the default message must not repeat it
+		assert!(!PulseSettings::default().wakeMessage.contains("back"));
+		assert!(!WAKE_MESSAGE_OLD.contains(&PulseSettings::default().wakeMessage.as_str()));
 	}
 }
