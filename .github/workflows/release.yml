@@ -1,4 +1,5 @@
 # Release started by hand (Actions → release → Run workflow) with the expected version.
+# Binaries: Linux x86_64 (static, musl) and macOS Apple Silicon.
 # Every check runs first; the tag is created last, by the release itself, on the exact
 # commit that was checked. A failed run leaves neither tag nor release behind.
 name: release
@@ -76,13 +77,21 @@ jobs:
     needs: preflight
     uses: ./.github/workflows/ci.yml
 
-  release:
+  build:
     needs: checks
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            platform: x86_64-linux
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: aarch64-macos
+    runs-on: ${{ matrix.os }}
     env:
-      TARGET: x86_64-unknown-linux-musl
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -91,7 +100,9 @@ jobs:
 
       - name: Toolchain
         run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y musl-tools
+          fi
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add "$TARGET"
@@ -105,12 +116,30 @@ jobs:
 
       - name: Package
         run: |
-          name="agent_defibrillator-$VERSION-x86_64-linux"
+          name="agent_defibrillator-$VERSION-$PLATFORM"
           mkdir "$name"
           cp "target/$TARGET/release/agent_defibrillator" README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$name/"
           tar czf "$name.tar.gz" "$name"
-          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
-          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: agent_defibrillator-*.tar.gz*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Release notes from CHANGELOG
         run: |
@@ -130,4 +159,4 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "agent_defibrillator $VERSION" \
             --notes-file notes.md \
-            "$ARCHIVE" "$ARCHIVE.sha256"
+            dist/*

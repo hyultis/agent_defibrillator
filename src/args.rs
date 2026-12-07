@@ -28,7 +28,7 @@ Avec une commande : configuration et tests sans client MCP.";
 pub struct Args
 {
 	/// Dossier de configuration (défaut : $XDG_CONFIG_HOME/agent_defibrillator ou
-	/// ~/.config/agent_defibrillator)
+	/// ~/.config/agent_defibrillator ; macOS : ~/Library/Application Support/agent_defibrillator)
 	#[arg(long, global = true, value_name = "DOSSIER")]
 	pub configDir: Option<PathBuf>,
 
@@ -102,14 +102,15 @@ pub enum Command
 	Config,
 
 	/// Installe pour l'utilisateur : binaire et lien `defib` dans ~/.local/bin, service
-	/// systemd HTTP local avec jeton, déclaration dans Claude Code / Claude Desktop et Codex
+	/// HTTP local avec jeton (systemd sous Linux, launchd sous macOS), déclaration dans
+	/// Claude Code / Claude Desktop et Codex
 	Install
 	{
 		/// Port local du service HTTP
 		#[arg(long, default_value_t = PORT_DEFAULT, value_parser = clap::value_parser!(u16).range(1..))]
 		port: u16,
 
-		/// Sans service systemd (tests, ou serveur lancé à la main)
+		/// Sans service (tests, ou serveur lancé à la main)
 		#[arg(long)]
 		noService: bool,
 	},
@@ -248,14 +249,27 @@ impl Args
 		{
 			return Ok(dir.clone());
 		}
-		if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+		// macOS: the usual place of application data, whatever XDG_CONFIG_HOME says
+		#[cfg(target_os = "macos")]
 		{
-			return Ok(PathBuf::from(xdg).join("agent_defibrillator"));
+			let home = std::env::var_os("HOME").ok_or("HOME n'est pas défini : utiliser --config-dir")?;
+			return Ok(PathBuf::from(home)
+				.join("Library")
+				.join("Application Support")
+				.join("agent_defibrillator"));
 		}
-		let home = std::env::var_os("HOME")
-			.ok_or("ni XDG_CONFIG_HOME ni HOME ne sont définis : utiliser --config-dir")?;
-		return Ok(PathBuf::from(home)
-			.join(".config")
-			.join("agent_defibrillator"));
+		#[cfg(not(target_os = "macos"))]
+		{
+			if let Some(xdg) =
+				std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+			{
+				return Ok(PathBuf::from(xdg).join("agent_defibrillator"));
+			}
+			let home = std::env::var_os("HOME")
+				.ok_or("ni XDG_CONFIG_HOME ni HOME ne sont définis : utiliser --config-dir")?;
+			return Ok(PathBuf::from(home)
+				.join(".config")
+				.join("agent_defibrillator"));
+		}
 	}
 }

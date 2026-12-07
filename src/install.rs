@@ -1,18 +1,26 @@
 //! Installation on the user account: binary in `~/.local/bin` (plus the `defib`
-//! link), systemd user service serving the MCP over local HTTP with a Bearer token,
+//! link), user service (systemd on Linux, launchd on macOS) serving the MCP over
+//! local HTTP with a Bearer token,
 //! and declaration of the server in the MCP clients found (Claude Code, whose user
 //! entries Claude Desktop also loads, and Codex). `uninstall` undoes it all but the
 //! configuration folder.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+#[cfg(target_os = "macos")]
+mod launchd;
+#[cfg(target_os = "linux")]
+mod systemd;
+#[cfg(target_os = "macos")]
+use launchd as service;
+#[cfg(target_os = "linux")]
+use systemd as service;
+
 const MCP_NAME: &str = "agent_defibrillator";
-const SERVICE_NAME: &str = "agent-defibrillator.service";
 const BINARY_NAME: &str = "agent_defibrillator";
 const LINK_NAME: &str = "defib";
 const TOKEN_FILE: &str = "http-token";
@@ -47,7 +55,7 @@ pub fn httpToken_ensure(configDir: &Path) -> Result<String, String>
 pub struct InstallOptions
 {
 	pub port: u16,
-	/// false: no systemd service (tests, or a server started by hand).
+	/// false: no service (tests, or a server started by hand).
 	pub service: bool,
 }
 
@@ -58,7 +66,8 @@ struct Layout
 	configDir: PathBuf,
 	binary: PathBuf,
 	link: PathBuf,
-	unit: PathBuf,
+	/// Service definition (systemd unit, launchd plist).
+	serviceFile: PathBuf,
 }
 
 impl Layout
@@ -72,11 +81,7 @@ impl Layout
 		return Ok(Layout {
 			binary: binDir.join(BINARY_NAME),
 			link: binDir.join(LINK_NAME),
-			unit: home
-				.join(".config")
-				.join("systemd")
-				.join("user")
-				.join(SERVICE_NAME),
+			serviceFile: service::file_get(&home),
 			configDir,
 			home,
 		});
@@ -87,15 +92,14 @@ impl Layout
 		return format!("http://127.0.0.1:{}/mcp", port);
 	}
 
-	/// Port of the installed service, read back from its unit.
+	/// Port of the installed service, read back from its definition (the only
+	/// `127.0.0.1:<port>` address it holds).
 	fn port_get(&self) -> Option<u16>
 	{
-		let unit = std::fs::read_to_string(&self.unit).ok()?;
-		let address = unit
-			.split_whitespace()
-			.skip_while(|word| *word != "--http")
-			.nth(1)?;
-		return address.trim_matches('"').rsplit(':').next()?.parse().ok();
+		let definition = std::fs::read_to_string(&self.serviceFile).ok()?;
+		let (_, after) = definition.split_once("127.0.0.1:")?;
+		let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+		return digits.parse().ok();
 	}
 }
 
@@ -120,7 +124,7 @@ pub async fn install(configDir: &Path, options: &InstallOptions) -> Result<(), S
 	}
 	else
 	{
-		println!("[--] service systemd non installé (--no-service)");
+		println!("[--] service non installé (--no-service)");
 	}
 
 	let url = Layout::url_get(options.port);
@@ -158,18 +162,10 @@ pub async fn install(configDir: &Path, options: &InstallOptions) -> Result<(), S
 pub fn uninstall(configDir: &Path) -> Result<(), String>
 {
 	let layout = Layout::get(configDir)?;
-	if layout.unit.exists()
+	if layout.serviceFile.exists()
 	{
-		let _ = systemctl(&["disable", "--now", SERVICE_NAME]);
-		std::fs::remove_file(&layout.unit).map_err(|err| {
-			format!(
-				"suppression de {} impossible : {}",
-				layout.unit.display(),
-				err
-			)
-		})?;
-		let _ = systemctl(&["daemon-reload"]);
-		println!("[ok] service {} arrêté et supprimé", SERVICE_NAME);
+		service::remove(&layout.serviceFile)?;
+		println!("[ok] service {} arrêté et supprimé", service::NAME);
 	}
 
 	for result in [claudeCode_remove(&layout), codex_remove(&layout)]
@@ -225,12 +221,12 @@ pub fn doctor_get(configDir: &Path) -> Vec<(bool, String)>
 		));
 		return lines;
 	};
-	let active = systemctl(&["is-active", "--quiet", SERVICE_NAME]).is_ok();
+	let active = service::isActive();
 	lines.push((
 		active,
 		format!(
 			"service {} {}",
-			SERVICE_NAME,
+			service::NAME,
 			if active { "actif" } else { "inactif" }
 		),
 	));
@@ -380,39 +376,39 @@ async fn service_install(layout: &Layout, port: u16) -> Result<(), String>
 		println!("[--] port du service : {} → {}", installedPort, port);
 	}
 	// absolute entries only (a relative one would resolve in the woken session's
-	// directory), without characters systemd would interpret
+	// directory), without characters the service manager would interpret
 	let path = std::env::var("PATH")
 		.unwrap_or_default()
 		.split(':')
-		.filter(|entry| {
-			entry.starts_with('/') && !entry.contains(['"', '\\', '%', '$', '\n', '\r'])
-		})
+		.filter(|entry| service::pathEntry_isValid(entry))
 		.collect::<Vec<_>>()
 		.join(":");
-	let unit = format!(
-		"[Unit]\nDescription=agent_defibrillator : réveil de sessions d'agent (MCP HTTP local)\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=\"{}\" --config-dir \"{}\" --http 127.0.0.1:{}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=10\n# PATH de l'installation : commandes de repli (claude, codex) comme dans le shell\nEnvironment=\"PATH={}\"\n\n[Install]\nWantedBy=default.target\n",
-		layout.binary.display(),
-		layout.configDir.display(),
-		port,
-		path
-	);
-	let unitDir = layout.unit.parent().ok_or("dossier systemd invalide")?;
-	std::fs::create_dir_all(unitDir)
-		.map_err(|err| format!("création de {} impossible : {}", unitDir.display(), err))?;
-	file_write(&layout.unit, &unit, 0o644)?;
-	systemctl(&["daemon-reload"])?;
-	systemctl(&["enable", SERVICE_NAME])?;
-	systemctl(&["restart", SERVICE_NAME])?;
+	let definition = service::content_get(&layout.binary, &layout.configDir, port, &path);
+	let serviceDir = layout
+		.serviceFile
+		.parent()
+		.ok_or("dossier du service invalide")?;
+	std::fs::create_dir_all(serviceDir)
+		.map_err(|err| format!("création de {} impossible : {}", serviceDir.display(), err))?;
+	// launchd writes the service output there and does not create the folder
+	std::fs::create_dir_all(layout.configDir.join("traces")).map_err(|err| {
+		format!(
+			"création de {} impossible : {}",
+			layout.configDir.join("traces").display(),
+			err
+		)
+	})?;
+	file_write(&layout.serviceFile, &definition, 0o644)?;
+	service::start(&layout.serviceFile)?;
 
 	let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
 	for _ in 0..50
 	{
-		if tokio::net::TcpStream::connect(address).await.is_ok()
-			&& systemctl(&["is-active", "--quiet", SERVICE_NAME]).is_ok()
+		if tokio::net::TcpStream::connect(address).await.is_ok() && service::isActive()
 		{
 			println!(
 				"[ok] service {} actif sur {}",
-				SERVICE_NAME,
+				service::NAME,
 				Layout::url_get(port)
 			);
 			return Ok(());
@@ -420,31 +416,12 @@ async fn service_install(layout: &Layout, port: u16) -> Result<(), String>
 		tokio::time::sleep(Duration::from_millis(200)).await;
 	}
 	return Err(format!(
-		"le service {} ne répond pas sur le port {} (port déjà pris ? voir `systemctl --user status {}` et les traces de {})",
-		SERVICE_NAME,
+		"le service {} ne répond pas sur le port {} (port déjà pris ? voir `{}` et les traces de {})",
+		service::NAME,
 		port,
-		SERVICE_NAME,
+		service::statusHint(),
 		layout.configDir.join("traces").display()
 	));
-}
-
-fn systemctl(args: &[&str]) -> Result<(), String>
-{
-	let output = Command::new("systemctl")
-		.arg("--user")
-		.args(args)
-		.stdin(Stdio::null())
-		.output()
-		.map_err(|err| format!("systemctl introuvable : {}", err))?;
-	if !output.status.success()
-	{
-		return Err(format!(
-			"systemctl --user {} : {}",
-			args.join(" "),
-			String::from_utf8_lossy(&output.stderr).trim()
-		));
-	}
-	return Ok(());
 }
 
 /// `claude` CLI: in PATH, else the one bundled with Claude Desktop (most recent),
@@ -458,11 +435,16 @@ fn claudeCli_find(layout: &Layout) -> Option<PathBuf>
 	{
 		return Some(found);
 	}
-	let bundled = layout
+	// versions bundled by Claude Desktop (macOS location to confirm on a real Mac)
+	#[cfg(target_os = "macos")]
+	let desktopDir = layout
 		.home
-		.join(".config")
-		.join("Claude")
-		.join("claude-code");
+		.join("Library")
+		.join("Application Support")
+		.join("Claude");
+	#[cfg(not(target_os = "macos"))]
+	let desktopDir = layout.home.join(".config").join("Claude");
+	let bundled = desktopDir.join("claude-code");
 	let mut candidates: Vec<PathBuf> = std::fs::read_dir(&bundled)
 		.into_iter()
 		.flatten()

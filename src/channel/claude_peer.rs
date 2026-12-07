@@ -38,7 +38,9 @@ pub struct ClaudeLiveSession
 	/// `claude-desktop`, `cli`…
 	#[serde(default)]
 	pub entrypoint: Option<String>,
+	/// Process start time; only compared on Linux for now (format elsewhere unknown).
 	#[serde(default, skip_serializing)]
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 	procStart: Option<String>,
 	#[serde(default, skip_serializing)]
 	messagingSocketPath: Option<String>,
@@ -99,6 +101,7 @@ impl ClaudeLiveSession
 
 	/// Same process still running (pid not recycled): compares the recorded start time
 	/// with field 22 of `/proc/<pid>/stat`.
+	#[cfg(target_os = "linux")]
 	fn isAlive(&self) -> bool
 	{
 		let Some(recorded) = &self.procStart
@@ -118,6 +121,22 @@ impl ClaudeLiveSession
 			return false;
 		};
 		return rest.split_whitespace().nth(19) == Some(recorded.as_str());
+	}
+
+	/// A process with this pid is running (`ps`, no `/proc`). The recorded start time is
+	/// not compared yet: its format outside Linux is still to be observed. A recycled
+	/// pid is caught later anyway: its socket no longer accepts connections.
+	#[cfg(not(target_os = "linux"))]
+	fn isAlive(&self) -> bool
+	{
+		return std::process::Command::new("ps")
+			.args(["-p", &self.pid.to_string(), "-o", "pid="])
+			.stdin(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null())
+			.output()
+			.is_ok_and(|output| {
+				output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+			});
 	}
 
 	/// Sends `message` as a peer message; the session processes it as soon as it is idle.

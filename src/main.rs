@@ -124,7 +124,7 @@ async fn serve_http(
 
 	HTrace!((Level::NOTICE) "serveur MCP prêt sur http://{}/mcp", addr);
 	// MCP clients keep long lived streams open: a graceful shutdown alone would wait
-	// for them forever (systemd then kills after its stop timeout). Stop accepting,
+	// for them forever (systemd or launchd then kills after its stop timeout). Stop accepting,
 	// give pending requests SHUTDOWN_GRACE, then exit.
 	let (stopSender, stopReceiver) = tokio::sync::watch::channel(false);
 	tokio::spawn(async move {
@@ -157,7 +157,7 @@ async fn serve_http(
 	return Ok(());
 }
 
-/// Ctrl-C, or SIGTERM sent by systemd when the service stops.
+/// Ctrl-C, or SIGTERM sent by systemd or launchd when the service stops.
 async fn shutdown_wait()
 {
 	let mut terminate =
