@@ -1,11 +1,13 @@
 [package]
 name = "agent_defibrillator"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 authors = ["hyultis"]
 description = "Local MCP server that lets an AI agent wake another agent's session (Claude Code, Codex)"
 readme = "README.md"
+publish = false
 repository = "https://github.com/hyultis/agent_defibrillator"
 keywords = ["mcp", "agent", "claude", "codex", "wake"]
 categories = ["command-line-utilities", "development-tools"]

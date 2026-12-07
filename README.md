@@ -21,11 +21,21 @@ A closed session falls back to a resume command (`claude --resume …`,
 
 ## Installation
 
+From a [release](https://github.com/hyultis/agent_defibrillator/releases)
+(Linux x86_64 binary):
+
+```bash
+tar xzf agent_defibrillator-*-x86_64-linux.tar.gz
+./agent_defibrillator-*-x86_64-linux/agent_defibrillator install
+```
+
+Or from the sources (Rust 1.97 or later):
+
 ```bash
 ./install.sh
 ```
 
-This installs the `agent_defibrillator` binary and the `defib` command in
+Either way, this installs the `agent_defibrillator` binary and the `defib` command in
 `~/.local/bin`. It starts a local systemd user service on
 `http://127.0.0.1:8766/mcp`, protected by a token. It also declares the server
 in Claude Code / Claude Desktop and Codex, backing up each file it changes.
@@ -45,16 +55,16 @@ At the start of each session, call the agent_defibrillator `session_register`
 tool with your application (`claude-code` or `codex`) and this project's
 absolute directory. Keep the returned secret private and pass it as `from`
 when you wake another agent; if you lose it, register again.
+
+To ask another agent something:
+1. Leave the message through the usual channel (Agent Mail…).
+2. Wake it: call `pulse` with `key` (the agent to wake, see `session_list`)
+   and `from` (your secret). The answer says right away if the wake failed,
+   without waiting for the woken agent to finish.
+
 When an agent_defibrillator wake-up arrives, check your Agent Mail inbox and
 handle pending messages.
 ```
-
-To ask another agent something:
-
-1. Leave the message through your usual channel (Agent Mail…).
-2. Wake it: MCP tool `pulse` with `key` (the agent to wake) and `from` (your secret).
-   The answer says right away if the wake failed, without waiting for the woken
-   agent to finish.
 
 Every agent can wake every other one, never itself, and a session is woken at
 most once every 30 s (`pulse/minIntervalSecs`). A woken agent answers by

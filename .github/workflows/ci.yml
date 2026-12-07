@@ -1,0 +1,37 @@
+# Checks of every push and pull request, a weekly dependency audit (new advisories on
+# code already released), and the checks the release workflow runs before building.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - name: Audit dependencies (RustSec)
+        # vulnerabilities, unsound and yanked crates fail; unmaintained ones only warn
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --deny yanked --deny unsound
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked

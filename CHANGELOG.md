@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — unreleased
+## 1.0.0 — 2026-12-07
 
 First release, Linux only.
 
@@ -13,7 +13,8 @@ First release, Linux only.
   session and gets a private secret, used as `from` and for its own settings.
 - Per session IN / OUT flags, at most one wake every 30 s per session, no
   self-wake, quick failure report.
-- `./install.sh`: user systemd service, token, Claude Code / Claude Desktop and
+- Linux x86_64 binary attached to each GitHub release (see `RELEASING.md`); `./install.sh` from the
+  sources. `install`: user systemd service, token, Claude Code / Claude Desktop and
   Codex declarations (with backups); `defib uninstall`.
 - `defib` command line for manual fixes and tests (`defib --help`).
 - `pulse/wakeBack` (`NO`, `YES`, `ONLY_ASK_OR_USER` by default): whether a woken

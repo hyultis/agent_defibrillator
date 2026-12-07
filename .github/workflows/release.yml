@@ -1,0 +1,133 @@
+# Release started by hand (Actions → release → Run workflow) with the expected version.
+# Every check runs first; the tag is created last, by the release itself, on the exact
+# commit that was checked. A failed run leaves neither tag nor release behind.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, as in Cargo.toml (e.g. 1.0.0, 1.1.0-rc1)"
+        required: true
+        type: string
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # inputs only reach the scripts through the environment, never spliced into them
+  VERSION: ${{ inputs.version }}
+  TAG: v${{ inputs.version }}
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Started from master
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/master" ]; then
+            echo "::error::run it from master, not $GITHUB_REF"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Version format
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::\"$VERSION\" is not a version (1.2.3 or 1.2.3-rc1)"
+            exit 1
+          fi
+
+      - name: Version matches Cargo.toml
+        run: |
+          cargoVersion="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [ "$cargoVersion" != "$VERSION" ]; then
+            echo "::error::asked for $VERSION but Cargo.toml says $cargoVersion"
+            exit 1
+          fi
+
+      - name: Tag and release do not exist yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
+            echo "::error::tag $TAG already exists"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::a release $TAG already exists (maybe a draft): delete it first"
+            exit 1
+          fi
+
+      - name: Dated CHANGELOG section
+        run: |
+          heading="$(grep -m1 -F "## $VERSION " CHANGELOG.md || true)"
+          if ! [[ "$heading" =~ ^"## $VERSION — "[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error::CHANGELOG.md needs a \"## $VERSION — YYYY-MM-DD\" section (found: \"$heading\")"
+            exit 1
+          fi
+
+  checks:
+    needs: preflight
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # history and tags: build.rs records the tag and commit (`defib version`)
+          fetch-depth: 0
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+
+      - name: Build
+        run: |
+          # local tag only, never pushed: the binary reports the version it ships as
+          git tag "$TAG"
+          cargo build --release --locked --target "$TARGET"
+          "target/$TARGET/release/agent_defibrillator" version
+
+      - name: Package
+        run: |
+          name="agent_defibrillator-$VERSION-x86_64-linux"
+          mkdir "$name"
+          cp "target/$TARGET/release/agent_defibrillator" README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$name/"
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Release notes from CHANGELOG
+        run: |
+          # the "## <version> — <date>" section, up to the next "## "
+          awk -v heading="## $VERSION " '
+            /^## / { if (found) exit; if (index($0, heading) == 1) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+
+      - name: Create the release (and its tag)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" "${flags[@]}" \
+            --target "$GITHUB_SHA" \
+            --title "agent_defibrillator $VERSION" \
+            --notes-file notes.md \
+            "$ARCHIVE" "$ARCHIVE.sha256"
