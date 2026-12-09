@@ -151,6 +151,25 @@ fn rollouts_get(dir: &Path) -> HashMap<String, PathBuf>
 	return rollouts;
 }
 
+/// Thread id and directory of a rollout file `rollout-…-<id>.jsonl` (sub-agent threads
+/// left out).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn rollout_thread(path: &Path) -> Option<(String, String)>
+{
+	let name = path.file_name()?.to_str()?;
+	let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+	if stem.len() <= 36 || !stem.is_char_boundary(stem.len() - 36)
+	{
+		return None;
+	}
+	let meta = sessionMeta_read(path)?;
+	if meta.parent_thread_id.is_some()
+	{
+		return None;
+	}
+	return Some((stem[stem.len() - 36..].to_string(), meta.cwd));
+}
+
 fn rollout_isActive(path: &Path) -> bool
 {
 	return std::fs::metadata(path)

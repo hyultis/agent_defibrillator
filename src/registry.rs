@@ -30,6 +30,9 @@ pub struct RegisterRequest<'a>
 	/// Own session identifier, when the agent knows it (removes any ambiguity).
 	pub sessionId: Option<&'a str>,
 	pub description: Option<&'a str>,
+	/// The caller's session as recognized from its process: when known, the
+	/// registration can only be for that session (no other project's directory).
+	pub verified: Option<&'a crate::caller::Identified>,
 }
 
 pub struct Registered
@@ -235,6 +238,57 @@ impl Registry
 			.ok_or(unknown);
 	}
 
+	/// The calling session: recognized from its process when possible (no secret to
+	/// keep), else proved by its secret `from`. A secret given by a recognized caller
+	/// must belong to the same application and directory.
+	pub fn caller_resolve(
+		&self,
+		identified: Option<&crate::caller::Identified>,
+		fromSecret: Option<&str>,
+	) -> Result<(String, Session), String>
+	{
+		let fromSecret = fromSecret.filter(|secret| !secret.trim().is_empty());
+		let Some(identified) = identified
+		else
+		{
+			return match fromSecret
+			{
+				Some(secret) => self.caller_get(secret),
+				None => Err("ta session n'est pas reconnue automatiquement : passe ton secret `from` (renvoyé par session_register) ; perdu : appelle session_register à nouveau avec ton application et ton dossier".to_string()),
+			};
+		};
+		let applications = self.applications_get()?;
+		let channel_get = |session: &Session| {
+			applications
+				.get(&session.application)
+				.map(|application| application.channel)
+		};
+		let sessions = self.sessions_get()?;
+		if let Some((key, session)) = sessions.iter().find(|(_, session)| {
+			session.sessionId == identified.sessionId && channel_get(session) == Some(identified.channel)
+		})
+		{
+			return Ok((key.clone(), session.clone()));
+		}
+		if let Some(secret) = fromSecret
+		{
+			let (key, session) = self.caller_get(secret)?;
+			if channel_get(&session) != Some(identified.channel)
+				|| path_normalize(&session.cwd) != path_normalize(&identified.cwd)
+			{
+				return Err(format!(
+					"ce secret appartient à « {} », pas à ta session ({}) : appelle session_register",
+					key, identified.cwd
+				));
+			}
+			return Ok((key, session));
+		}
+		return Err(format!(
+			"ta session ({} dans {}) n'est pas déclarée : appelle session_register avec ton application",
+			identified.sessionId, identified.cwd
+		));
+	}
+
 	/// Session and application to wake, and the caller's key. The caller proves its
 	/// identity with its secret; it needs OUT, the woken session IN; any session may
 	/// wake any other, never itself.
@@ -245,6 +299,17 @@ impl Registry
 	) -> Result<(Session, Application, String), String>
 	{
 		let (from, caller) = self.caller_get(fromSecret)?;
+		return self.pulseTarget_getFor(key, from, caller);
+	}
+
+	/// `pulseTarget_get` for a caller already resolved (`caller_resolve`).
+	pub fn pulseTarget_getFor(
+		&self,
+		key: &str,
+		from: String,
+		caller: Session,
+	) -> Result<(Session, Application, String), String>
+	{
 		if !caller.wakeOut
 		{
 			return Err(format!(
@@ -445,6 +510,37 @@ impl Registry
 					request.application
 				)
 			})?;
+		if let Some(verified) = request.verified
+		{
+			if application.channel != verified.channel
+			{
+				return Err(format!(
+					"ta session n'est pas une session « {} » (canal {:?})",
+					request.application, verified.channel
+				));
+			}
+			if !request.cwd.is_empty() && path_normalize(request.cwd) != path_normalize(&verified.cwd)
+			{
+				return Err(format!(
+					"ta session travaille dans {}, pas dans {} : on ne s'inscrit que pour son propre dossier",
+					verified.cwd, request.cwd
+				));
+			}
+			if let Some(sessionId) = request.sessionId
+				&& sessionId != verified.sessionId
+			{
+				return Err(format!(
+					"ta session est {}, pas {} : on ne s'inscrit que pour soi",
+					verified.sessionId, sessionId
+				));
+			}
+			return self.session_register(&RegisterRequest {
+				cwd: &verified.cwd,
+				sessionId: Some(&verified.sessionId),
+				verified: None,
+				..*request
+			});
+		}
 		if !Path::new(request.cwd).is_absolute()
 		{
 			return Err(format!(
@@ -787,6 +883,68 @@ mod tests
 		let renewed = registry.secret_renew("alice").expect("renew");
 		assert!(registry.pulseTarget_get("bob", &alice).is_err());
 		assert!(registry.pulseTarget_get("bob", &renewed).is_ok());
+
+		// caller recognized from its process: no secret needed, never another session
+		let recognized = |sessionId: &str, cwd: &str| crate::caller::Identified {
+			channel: crate::channel::Channel::CodexAppServer,
+			sessionId: sessionId.to_string(),
+			cwd: cwd.to_string(),
+			pid: 1,
+		};
+		let aliceProcess = recognized("id-a", "/tmp");
+		assert_eq!(
+			registry
+				.caller_resolve(Some(&aliceProcess), None)
+				.expect("recognized")
+				.0,
+			"alice"
+		);
+		// a recognized caller stays itself even with someone else's secret in hand
+		assert_eq!(
+			registry
+				.caller_resolve(Some(&aliceProcess), Some(&bob))
+				.expect("recognized")
+				.0,
+			"alice"
+		);
+		// an undeclared recognized session: its secret must match its directory
+		let newConversation = recognized("id-new", "/tmp");
+		assert!(registry.caller_resolve(Some(&newConversation), None).is_err());
+		assert_eq!(
+			registry
+				.caller_resolve(Some(&newConversation), Some(&renewed))
+				.expect("same directory")
+				.0,
+			"alice"
+		);
+		assert!(
+			registry
+				.caller_resolve(Some(&recognized("id-new", "/elsewhere")), Some(&renewed))
+				.is_err()
+		);
+		// not recognized: the secret, as before
+		assert!(registry.caller_resolve(None, None).is_err());
+		assert_eq!(
+			registry
+				.caller_resolve(None, Some(&renewed))
+				.expect("secret")
+				.0,
+			"alice"
+		);
+		// registration of a recognized session: only for its own directory
+		let elsewhere = recognized("id-z", "/home/projet2");
+		assert!(
+			registry
+				.session_register(&RegisterRequest {
+					application: "codex",
+					cwd: "/tmp",
+					key: Some("intrus"),
+					sessionId: None,
+					description: None,
+					verified: Some(&elsewhere),
+				})
+				.is_err()
+		);
 
 		registry.session_remove("alice").expect("remove");
 		assert!(

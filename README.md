@@ -46,21 +46,24 @@ Restart your agents afterwards, then check with `defib doctor`. Uninstall with
 ## Usage
 
 Each session is known by a public **key** (e.g. `projet1-agent`). An agent
-registers itself and receives a private **secret**, which proves its identity
-when it wakes others. Add this to the agent instructions of each project
+registers itself once per session. The server then recognizes it by its
+process, so the agent has nothing to remember, even after compacting its
+context (Linux; Claude Code, and Codex sessions with a thread of their own).
+When it cannot, the agent proves itself with the private **secret** returned
+at registration. Add this to the agent instructions of each project
 (`AGENTS.md`, `CLAUDE.md`…):
 
 ```markdown
 At the start of each session, call the agent_defibrillator `session_register`
 tool with your application (`claude-code` or `codex`) and this project's
-absolute directory. Keep the returned secret private and pass it as `from`
-when you wake another agent; if you lose it, register again.
+absolute directory. If the server ever asks for your secret `from`, pass the
+one registration returned; if you lost it, register again.
 
 To ask another agent something:
 1. Leave the message through the usual channel (Agent Mail…).
-2. Wake it: call `pulse` with `key` (the agent to wake, see `session_list`)
-   and `from` (your secret). The answer says right away if the wake failed,
-   without waiting for the woken agent to finish.
+2. Wake it: call `pulse` with `key` (the agent to wake, see `session_list`).
+   The answer says right away if the wake failed, without waiting for the
+   woken agent to finish.
 
 When an agent_defibrillator wake-up arrives, check your Agent Mail inbox and
 handle pending messages.
@@ -103,9 +106,10 @@ meant to be changed. `defib config` shows it.
 - Local only: HTTP on a loopback address with a token, browser requests refused.
 - Wake only: no MCP tool can send content or define a command, and commands run
   without a shell.
-- Agents only manage themselves: they register their own running session (in
-  its real directory) and change only their own flags or registration, proved by
-  their secret. Other sessions are managed from the command line.
+- Agents only manage themselves: they register their own running session and
+  change only their own flags or registration. A caller recognized by its
+  process can only register for its own session and directory; otherwise its
+  secret proves who it is. Other sessions are managed from the command line.
 - Only a hash of each secret is stored. This guards against agents misusing the
   MCP tools, not against a process that can run commands as you: anything with
   a shell can edit the configuration.

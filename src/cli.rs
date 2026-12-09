@@ -137,6 +137,7 @@ fn session_register(
 		key,
 		sessionId,
 		description,
+		verified: None,
 	})?;
 	println!("{}", registered_message(&registered));
 	return Ok(());
