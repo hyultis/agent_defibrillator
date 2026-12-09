@@ -146,7 +146,7 @@ fn session_register(
 pub fn registered_message(registered: &Registered) -> String
 {
 	return format!(
-		"Session « {} » {} ({} {}, {}).\nTon secret `from` (garde-le pour toi, il prouve ton identité ; l'ancien ne marche plus) : {}\nUtilise-le comme `from` pour réveiller d'autres agents. Perdu : appelle à nouveau session_register.",
+		"Session « {} » {} ({} {}, {}).\nTon secret `from` (garde-le pour toi ; l'ancien ne marche plus) : {}\nEn général le serveur te reconnaît sans lui : ne le passe que s'il le demande. Perdu : appelle à nouveau session_register.",
 		registered.key,
 		if registered.rebound
 		{
