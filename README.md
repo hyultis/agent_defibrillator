@@ -53,7 +53,7 @@ Each session is known by a public **key** (e.g. `projet1-agent`). An agent
 registers itself once per session. The server then recognizes it, so the
 agent has nothing to remember, even after compacting its context: Codex names
 the calling thread in each request, and a Claude Code session is found from
-its process (Linux for now).
+its process (Linux and macOS).
 When it cannot, the agent proves itself with the private **secret** returned
 at registration. Add this to the agent instructions of each project
 (`AGENTS.md`, `CLAUDE.md`…):
