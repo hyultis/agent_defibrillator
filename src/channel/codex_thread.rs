@@ -151,6 +151,25 @@ fn rollouts_get(dir: &Path) -> HashMap<String, PathBuf>
 	return rollouts;
 }
 
+/// Root thread and directory of the thread `id`: a sub-agent thread is attributed to
+/// the user thread that started it.
+pub fn thread_root(id: &str) -> Option<(String, String)>
+{
+	let rollouts = rollouts_get(&codexHome_get()?.join("sessions"));
+	let mut current = id.to_string();
+	// a few levels of sub-agents at most
+	for _ in 0..4
+	{
+		let meta = sessionMeta_read(rollouts.get(&current)?)?;
+		match meta.parent_thread_id
+		{
+			Some(parent) => current = parent,
+			None => return Some((current, meta.cwd)),
+		}
+	}
+	return None;
+}
+
 fn rollout_isActive(path: &Path) -> bool
 {
 	return std::fs::metadata(path)

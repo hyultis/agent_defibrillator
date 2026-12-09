@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- The server recognizes the calling agent session: the Codex thread named in
+  each request (`_meta.threadId`, Codex 0.160 and later), or the Claude Code
+  session found from its process (Linux: the local connection, or the parent
+  of a stdio server). `from` is no longer needed, so an agent no longer loses its identity when it compacts its
+  context. Otherwise, the secret still works and the error says to register
+  again. A recognized caller can only register for its own session and
+  directory.
+
 ## 1.0.0 — 2026-12-07
 
 First release, Linux only.

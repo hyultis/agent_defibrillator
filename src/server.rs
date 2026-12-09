@@ -5,40 +5,46 @@ use htrace::components::level::Level;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{RoleServer, ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
 use crate::application::PLACEHOLDERS;
+use crate::caller::Identified;
 use crate::pulse::{PulseLauncher, PulseRequest};
 use crate::registry::{RegisterRequest, Registry};
 
 const INSTRUCTIONS: &str = "agent_defibrillator réveille une autre session d'agent (sur un autre projet), par exemple après lui avoir déposé une demande d'information. Il ne transmet aucun contenu : la session réveillée reçoit uniquement le message de réveil fixé par la configuration. Déposer d'abord le contenu par le canal habituel (ex. Agent Mail), puis réveiller.
 
-Avant tout : `session_register` (application + ton répertoire de projet) déclare ta propre session sous une clé (conservée d'une session à l'autre) et te renvoie un secret `from`. Garde ce secret pour toi : il prouve ton identité, les clés étant publiques. À refaire à chaque nouvelle session, ou si tu as perdu le secret (un nouveau est créé, l'ancien ne marche plus).
+Avant tout : `session_register` (ton application, et ton répertoire de projet) déclare ta propre session sous une clé (conservée d'une session à l'autre). À refaire à chaque nouvelle session.
+
+Identité : le serveur reconnaît en général ta session tout seul (Codex par l'identifiant de thread, Claude Code par son processus) ; tu n'as alors rien à garder ni à passer. Sinon, il te le dit en erreur : passe alors le secret `from` renvoyé par `session_register` (garde-le pour toi, les clés étant publiques) ; perdu, par exemple après une compaction : rappelle `session_register` (un nouveau secret remplace l'ancien).
 
 Démarche :
 1. `session_list` : sessions déclarées, par clé, avec leurs flags (`in` : accepte d'être réveillée, `out` : peut réveiller les autres).
-2. `pulse` : réveille une session en arrière-plan (recommandé) ; `key` = la session à réveiller, `from` = ton secret. Le retour dit si le réveil a échoué, sans attendre la fin du tour réveillé.
+2. `pulse` : réveille une session en arrière-plan (recommandé) ; `key` = la session à réveiller (`from` = ton secret, seulement si le serveur le demande). Le retour dit si le réveil a échoué, sans attendre la fin du tour réveillé.
 3. `pulse_wait` : réveille et attend la fin de la session réveillée. Déconseillé : bloque l'appel et consomme le quota des deux sessions.
 
 Réveil en retour : quand tu as été réveillé, réponds par le canal du message ; la dernière phrase du message de réveil dit si tu peux réveiller l'appelant en retour (réglage `pulse/wakeBack` de l'utilisateur), suis-la.
 
-Tes réglages, avec ton secret : `session_flags` (IN / OUT), `session_remove` (retirer ta déclaration). Les autres sessions ne se gèrent que par l'utilisateur, en ligne de commande. `guide` détaille tout cela.";
+Tes réglages (secret seulement si le serveur le demande) : `session_flags` (IN / OUT), `session_remove` (retirer ta déclaration). Les autres sessions ne se gèrent que par l'utilisateur, en ligne de commande. `guide` détaille tout cela.";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SelfParams
 {
-	/// Your secret `from`, returned by `session_register` (not a key).
-	from: String,
+	/// Your secret `from` (returned by `session_register`, not a key). Not needed when the server recognizes your session by itself; required otherwise.
+	#[serde(default)]
+	from: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct FlagsParams
 {
-	/// Your secret `from`, returned by `session_register` (not a key).
-	from: String,
+	/// Your secret `from` (returned by `session_register`, not a key). Not needed when the server recognizes your session by itself; required otherwise.
+	#[serde(default)]
+	from: Option<String>,
 	/// IN: whether other sessions may wake you. Unchanged when absent.
 	#[serde(default, rename = "in")]
 	wakeIn: Option<bool>,
@@ -62,7 +68,8 @@ struct SessionRegisterParams
 {
 	/// Your application (see `application_list`), ex. `claude-code`, `codex`.
 	application: String,
-	/// Absolute directory of the project you work on (your working directory).
+	/// Absolute directory of the project you work on (your working directory). Taken from your session when the server recognizes it; required otherwise.
+	#[serde(default)]
 	cwd: String,
 	/// Wanted key; default: the key already declared for this application and directory, else `<directory>-agent`. Required when several agents of the same application share the directory.
 	#[serde(default)]
@@ -81,8 +88,9 @@ struct PulseParams
 {
 	/// Key of the session to wake (see `session_list`).
 	key: String,
-	/// Required: your secret `from`, returned by `session_register` (not a key): it proves who wakes; the woken agent sees your key.
-	from: String,
+	/// Your secret `from` (returned by `session_register`, not a key). Not needed when the server recognizes your session by itself; required otherwise.
+	#[serde(default)]
+	from: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -91,8 +99,9 @@ struct PulseWaitParams
 {
 	/// Key of the session to wake (see `session_list`).
 	key: String,
-	/// Required: your secret `from`, returned by `session_register` (not a key): it proves who wakes; the woken agent sees your key.
-	from: String,
+	/// Your secret `from` (returned by `session_register`, not a key). Not needed when the server recognizes your session by itself; required otherwise.
+	#[serde(default)]
+	from: Option<String>,
 	/// Maximum wait in seconds (capped by the server configuration).
 	#[serde(default)]
 	timeoutSecs: Option<u64>,
@@ -119,6 +128,49 @@ impl DefibrillatorServer
 	}
 }
 
+/// The agent session behind a request (see `caller`): the Codex thread the client names,
+/// else the process (HTTP: its loopback connection, stdio: the parent process).
+fn caller_identify(context: &RequestContext<RoleServer>) -> Option<Identified>
+{
+	if let Some(identified) = context
+		.meta
+		.0
+		.get("threadId")
+		.and_then(|value| value.as_str())
+		.and_then(crate::caller::codex_identify)
+	{
+		return Some(identified);
+	}
+	let Some(parts) = context.extensions.get::<axum::http::request::Parts>()
+	else
+	{
+		return crate::caller::stdio_identify();
+	};
+	let axum::extract::ConnectInfo(peer) = parts
+		.extensions
+		.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()?;
+	let serverPort = parts
+		.headers
+		.get("host")
+		.and_then(|host| host.to_str().ok())
+		.and_then(|host| host.rsplit_once(':'))
+		.and_then(|(_, port)| port.parse::<u16>().ok())?;
+	return crate::caller::http_identify(*peer, serverPort);
+}
+
+/// How the caller was recognized, for the traces.
+fn caller_describe(identified: Option<&Identified>) -> String
+{
+	return match identified
+	{
+		Some(identified) => format!(
+			"session {} ({}, {})",
+			identified.sessionId, identified.source, identified.cwd
+		),
+		None => "appelant non reconnu".to_string(),
+	};
+}
+
 fn json_pretty<T: serde::Serialize>(value: &T) -> Result<String, String>
 {
 	return serde_json::to_string_pretty(value)
@@ -137,7 +189,7 @@ impl DefibrillatorServer
 			.map(|(name, description)| format!("- `{}` : {}", name, description))
 			.collect();
 		return format!(
-			"{}\n\nConcepts :\n- application : comment relancer une session d'un outil d'agent, définie uniquement dans le fichier de configuration. `command` est l'exécutable (lancé sans shell), `args` ses arguments avec placeholders :\n{}\n  Accolades littérales : `{{{{` et `}}}}`.\n- session : clé explicite unique → application + `sessionId` (identifiant propre à l'application, ex. l'uuid de `claude --resume`) + `cwd` (répertoire absolu du projet) + description.\n\nDéclarer sa propre session : `session_register` avec ton application et ton répertoire de projet ; le serveur trouve ta session (la seule de ce répertoire, sinon la seule active ; `sessionId` en cas d'ambiguïté), reprend la clé déjà déclarée pour ce répertoire, sinon `<répertoire>-agent`, et te renvoie un nouveau secret `from`. À appeler au début de chaque session, par exemple sur consigne du fichier d'instructions du projet (AGENTS.md, CLAUDE.md). Une session sans secret valide peut être réveillée mais ne peut réveiller personne.\n\nMessage de réveil reçu par la session (configuration `pulse/wakeMessage`, suivi de la règle de réveil en retour `pulse/wakeBack` = {}) :\n{} {}\nLa sortie d'un `pulse` détaché est journalisée sur le serveur ; `pulse_wait` attend au plus {} s.",
+			"{}\n\nConcepts :\n- application : comment relancer une session d'un outil d'agent, définie uniquement dans le fichier de configuration. `command` est l'exécutable (lancé sans shell), `args` ses arguments avec placeholders :\n{}\n  Accolades littérales : `{{{{` et `}}}}`.\n- session : clé explicite unique → application + `sessionId` (identifiant propre à l'application, ex. l'uuid de `claude --resume`) + `cwd` (répertoire absolu du projet) + description.\n\nDéclarer sa propre session : `session_register` avec ton application et ton répertoire de projet ; le serveur trouve ta session (la seule de ce répertoire, sinon la seule active ; `sessionId` en cas d'ambiguïté), reprend la clé déjà déclarée pour ce répertoire, sinon `<répertoire>-agent`, et te renvoie un nouveau secret `from`. À appeler au début de chaque session, par exemple sur consigne du fichier d'instructions du projet (AGENTS.md, CLAUDE.md). Identité ensuite : le serveur reconnaît en général ta session tout seul (Codex : l'identifiant de thread de chaque requête ; Claude Code : son processus, sous Linux) ; sinon il demande le secret `from` en erreur. Une session ni reconnue ni munie d'un secret valide peut être réveillée mais ne peut réveiller personne.\n\nMessage de réveil reçu par la session (configuration `pulse/wakeMessage`, suivi de la règle de réveil en retour `pulse/wakeBack` = {}) :\n{} {}\nLa sortie d'un `pulse` détaché est journalisée sur le serveur ; `pulse_wait` attend au plus {} s.",
 			INSTRUCTIONS,
 			placeholders.join("\n"),
 			self.launcher.settings_get().wakeBack.name_get(),
@@ -228,40 +280,49 @@ impl DefibrillatorServer
 	async fn session_register(
 		&self,
 		Parameters(params): Parameters<SessionRegisterParams>,
+		context: RequestContext<RoleServer>,
 	) -> Result<String, String>
 	{
+		let identified = caller_identify(&context);
 		let registered = self.registry.session_register(&RegisterRequest {
 			application: &params.application,
 			cwd: &params.cwd,
 			key: params.key.as_deref(),
 			sessionId: params.sessionId.as_deref(),
 			description: params.description.as_deref(),
+			verified: identified.as_ref(),
 		})?;
-		HTrace!((Level::NOTICE) "session « {} » auto-déclarée ({} {}{})", registered.key, registered.session.application, registered.session.sessionId, if registered.rebound { ", re-liée" } else { "" });
+		HTrace!((Level::NOTICE) "session « {} » auto-déclarée ({} {}{}) ; {}", registered.key, registered.session.application, registered.session.sessionId, if registered.rebound { ", re-liée" } else { "" }, caller_describe(identified.as_ref()));
 		return Ok(crate::cli::registered_message(&registered));
 	}
 
-	/// Remove your own session declaration (proved by your secret `from`). Other sessions are managed by the user, from the command line.
+	/// Remove your own session declaration (you are recognized by the server, or prove it with your secret `from`). Other sessions are managed by the user, from the command line.
 	#[tool]
 	async fn session_remove(
 		&self,
 		Parameters(params): Parameters<SelfParams>,
+		context: RequestContext<RoleServer>,
 	) -> Result<String, String>
 	{
-		let (key, _) = self.registry.caller_get(&params.from)?;
+		let (key, _) = self
+			.registry
+			.caller_resolve(caller_identify(&context).as_ref(), params.from.as_deref())?;
 		self.registry.session_remove(&key)?;
 		HTrace!((Level::NOTICE) "session « {} » retirée par elle-même", key);
 		return Ok(format!("Session « {} » supprimée.", key));
 	}
 
-	/// Set your own flags (proved by your secret `from`): `in` = other sessions may wake you, `out` = you may wake others. Absent flags are unchanged.
+	/// Set your own flags (you are recognized by the server, or prove it with your secret `from`): `in` = other sessions may wake you, `out` = you may wake others. Absent flags are unchanged.
 	#[tool]
 	async fn session_flags(
 		&self,
 		Parameters(params): Parameters<FlagsParams>,
+		context: RequestContext<RoleServer>,
 	) -> Result<String, String>
 	{
-		let (key, _) = self.registry.caller_get(&params.from)?;
+		let (key, _) = self
+			.registry
+			.caller_resolve(caller_identify(&context).as_ref(), params.from.as_deref())?;
 		let session = self
 			.registry
 			.flags_set(&key, params.wakeIn, params.wakeOut)?;
@@ -276,10 +337,19 @@ impl DefibrillatorServer
 
 	/// Wake a session in the background and return immediately (recommended). Only wakes: the session receives the fixed wake message of the configuration, never content from the caller. When a session woke you, answer through the message channel and wake it back only as the last sentence of your wake message allows.
 	#[tool]
-	async fn pulse(&self, Parameters(params): Parameters<PulseParams>) -> Result<String, String>
+	async fn pulse(
+		&self,
+		Parameters(params): Parameters<PulseParams>,
+		context: RequestContext<RoleServer>,
+	) -> Result<String, String>
 	{
+		let identified = caller_identify(&context);
+		HTrace!((Level::NOTICE) "pulse vers « {} » : {}", params.key, caller_describe(identified.as_ref()));
+		let (from, caller) = self
+			.registry
+			.caller_resolve(identified.as_ref(), params.from.as_deref())?;
 		let (session, application, caller) =
-			self.registry.pulseTarget_get(&params.key, &params.from)?;
+			self.registry.pulseTarget_getFor(&params.key, from, caller)?;
 		return self
 			.launcher
 			.pulse(&PulseRequest {
@@ -296,10 +366,16 @@ impl DefibrillatorServer
 	async fn pulse_wait(
 		&self,
 		Parameters(params): Parameters<PulseWaitParams>,
+		context: RequestContext<RoleServer>,
 	) -> Result<String, String>
 	{
+		let identified = caller_identify(&context);
+		HTrace!((Level::NOTICE) "pulse_wait vers « {} » : {}", params.key, caller_describe(identified.as_ref()));
+		let (from, caller) = self
+			.registry
+			.caller_resolve(identified.as_ref(), params.from.as_deref())?;
 		let (session, application, caller) =
-			self.registry.pulseTarget_get(&params.key, &params.from)?;
+			self.registry.pulseTarget_getFor(&params.key, from, caller)?;
 		let request = PulseRequest {
 			key: &params.key,
 			session: &session,

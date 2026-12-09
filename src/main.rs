@@ -3,6 +3,7 @@
 
 mod application;
 mod args;
+mod caller;
 mod channel;
 mod cli;
 mod install;
@@ -133,7 +134,10 @@ async fn serve_http(
 	let mut graceful = stopReceiver.clone();
 	let mut forced = stopReceiver;
 	let serving = std::future::IntoFuture::into_future(
-		axum::serve(listener, router).with_graceful_shutdown(async move {
+		axum::serve(
+			listener,
+			router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+		).with_graceful_shutdown(async move {
 			let _ = graceful.wait_for(|stop| *stop).await;
 		}),
 	);
