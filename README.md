@@ -46,9 +46,10 @@ Restart your agents afterwards, then check with `defib doctor`. Uninstall with
 ## Usage
 
 Each session is known by a public **key** (e.g. `projet1-agent`). An agent
-registers itself once per session. The server then recognizes it by its
-process, so the agent has nothing to remember, even after compacting its
-context (Linux; Claude Code, and Codex sessions with a thread of their own).
+registers itself once per session. The server then recognizes it, so the
+agent has nothing to remember, even after compacting its context: Codex names
+the calling thread in each request, and a Claude Code session is found from
+its process (Linux for now).
 When it cannot, the agent proves itself with the private **secret** returned
 at registration. Add this to the agent instructions of each project
 (`AGENTS.md`, `CLAUDE.md`…):

@@ -1,16 +1,15 @@
 //! Who calls: the agent session behind an MCP request, recognized by its process
 //! instead of a secret it would have to keep in its context (lost on compaction).
 //!
-//! HTTP: the loopback TCP connection leads to the process owning its client end;
-//! stdio: the parent process. From that process (or one of its parents), the session
-//! is read from what the agent application itself publishes:
-//! - Claude Code: `~/.claude/sessions/<pid>.json` (session id, directory);
-//! - Codex: the rollout file `rollout-…-<thread id>.jsonl` the process keeps open
-//!   (only when it holds a single one: a daemon serving several threads stays
-//!   anonymous).
+//! - Codex (0.160 and later) names the calling thread in each tool call
+//!   (`_meta.threadId`), even when one app-server daemon serves several threads; its
+//!   rollout file gives the directory. Any OS.
+//! - Claude Code sends nothing of the kind: the process is found instead (HTTP: the
+//!   loopback TCP connection leads to the process owning its client end; stdio: the
+//!   parent process), then the session in `~/.claude/sessions/<pid>.json`. Linux
+//!   only for now (`/proc`).
 //!
-//! Linux only for now (`/proc`); elsewhere nothing is recognized and the caller
-//! proves itself with its secret.
+//! Otherwise nothing is recognized and the caller proves itself with its secret.
 
 use std::net::SocketAddr;
 
@@ -28,8 +27,29 @@ pub struct Identified
 	pub channel: Channel,
 	pub sessionId: String,
 	pub cwd: String,
-	/// Process the session was read from (for the traces only: never stored).
-	pub pid: u32,
+	/// How it was recognized, for the traces only (never stored).
+	pub source: String,
+}
+
+/// The Codex thread named by the client in the request `_meta` (`threadId`).
+pub fn codex_identify(threadId: &str) -> Option<Identified>
+{
+	if threadId.len() != 36 || !threadId.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+	{
+		return None;
+	}
+	let (root, cwd) = crate::channel::codex_thread::thread_root(threadId)?;
+	let source = match root == threadId
+	{
+		true => "thread Codex".to_string(),
+		false => format!("sous-agent {} du thread Codex", threadId),
+	};
+	return Some(Identified {
+		channel: Channel::CodexAppServer,
+		sessionId: root,
+		cwd,
+		source,
+	});
 }
 
 /// The session behind an HTTP request from `peer` to the local `serverPort`.
@@ -69,16 +89,7 @@ fn session_fromProcess(pid: u32) -> Option<Identified>
 				channel: Channel::ClaudePeer,
 				sessionId: session.sessionId.clone(),
 				cwd: session.cwd.clone(),
-				pid: current,
-			});
-		}
-		if let Some((sessionId, cwd)) = codexThread_fromProcess(current)
-		{
-			return Some(Identified {
-				channel: Channel::CodexAppServer,
-				sessionId,
-				cwd,
-				pid: current,
+				source: format!("processus {}", current),
 			});
 		}
 		current = parent_get(current)?;
@@ -94,31 +105,6 @@ fn session_fromProcess(pid: u32) -> Option<Identified>
 fn session_fromProcess(_pid: u32) -> Option<Identified>
 {
 	return None;
-}
-
-/// The Codex thread whose rollout the process keeps open, when it holds exactly one.
-#[cfg(target_os = "linux")]
-fn codexThread_fromProcess(pid: u32) -> Option<(String, String)>
-{
-	let mut threads: Vec<(String, String)> = std::fs::read_dir(format!("/proc/{}/fd", pid))
-		.ok()?
-		.flatten()
-		.filter_map(|fd| std::fs::read_link(fd.path()).ok())
-		.filter(|target| {
-			target
-				.file_name()
-				.and_then(|name| name.to_str())
-				.is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
-		})
-		.filter_map(|target| crate::channel::codex_thread::rollout_thread(&target))
-		.collect();
-	threads.sort();
-	threads.dedup();
-	return match threads.len()
-	{
-		1 => threads.pop(),
-		_ => None,
-	};
 }
 
 /// Parent pid (field 4 of `/proc/<pid>/stat`, after the command name in parentheses).

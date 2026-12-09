@@ -889,7 +889,7 @@ mod tests
 			channel: crate::channel::Channel::CodexAppServer,
 			sessionId: sessionId.to_string(),
 			cwd: cwd.to_string(),
-			pid: 1,
+			source: "test".to_string(),
 		};
 		let aliceProcess = recognized("id-a", "/tmp");
 		assert_eq!(

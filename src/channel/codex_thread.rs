@@ -151,23 +151,23 @@ fn rollouts_get(dir: &Path) -> HashMap<String, PathBuf>
 	return rollouts;
 }
 
-/// Thread id and directory of a rollout file `rollout-…-<id>.jsonl` (sub-agent threads
-/// left out).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn rollout_thread(path: &Path) -> Option<(String, String)>
+/// Root thread and directory of the thread `id`: a sub-agent thread is attributed to
+/// the user thread that started it.
+pub fn thread_root(id: &str) -> Option<(String, String)>
 {
-	let name = path.file_name()?.to_str()?;
-	let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
-	if stem.len() <= 36 || !stem.is_char_boundary(stem.len() - 36)
+	let rollouts = rollouts_get(&codexHome_get()?.join("sessions"));
+	let mut current = id.to_string();
+	// a few levels of sub-agents at most
+	for _ in 0..4
 	{
-		return None;
+		let meta = sessionMeta_read(rollouts.get(&current)?)?;
+		match meta.parent_thread_id
+		{
+			Some(parent) => current = parent,
+			None => return Some((current, meta.cwd)),
+		}
 	}
-	let meta = sessionMeta_read(path)?;
-	if meta.parent_thread_id.is_some()
-	{
-		return None;
-	}
-	return Some((stem[stem.len() - 36..].to_string(), meta.cwd));
+	return None;
 }
 
 fn rollout_isActive(path: &Path) -> bool

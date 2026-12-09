@@ -128,10 +128,19 @@ impl DefibrillatorServer
 	}
 }
 
-/// The agent session behind a request, recognized from its process (see `caller`):
-/// HTTP by its loopback connection, stdio by the parent process.
+/// The agent session behind a request (see `caller`): the Codex thread the client names,
+/// else the process (HTTP: its loopback connection, stdio: the parent process).
 fn caller_identify(context: &RequestContext<RoleServer>) -> Option<Identified>
 {
+	if let Some(identified) = context
+		.meta
+		.0
+		.get("threadId")
+		.and_then(|value| value.as_str())
+		.and_then(crate::caller::codex_identify)
+	{
+		return Some(identified);
+	}
 	let Some(parts) = context.extensions.get::<axum::http::request::Parts>()
 	else
 	{
@@ -155,8 +164,8 @@ fn caller_describe(identified: Option<&Identified>) -> String
 	return match identified
 	{
 		Some(identified) => format!(
-			"session {} (pid {}, {})",
-			identified.sessionId, identified.pid, identified.cwd
+			"session {} ({}, {})",
+			identified.sessionId, identified.source, identified.cwd
 		),
 		None => "appelant non reconnu".to_string(),
 	};
