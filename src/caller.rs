@@ -219,6 +219,9 @@ mod tests
 		let server = listener.local_addr().expect("addr");
 		let client = std::net::TcpStream::connect(server).expect("connect");
 		let peer = client.local_addr().expect("peer");
-		assert_eq!(pid_fromConnection(peer, server.port()), Some(std::process::id()));
+		assert_eq!(
+			pid_fromConnection(peer, server.port()),
+			Some(std::process::id())
+		);
 	}
 }
