@@ -12,8 +12,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
 
 const PEER_PROTOCOL: u64 = 1;
 /// Largest session record or key file read (they are a few hundred bytes).
@@ -126,7 +124,7 @@ impl ClaudeLiveSession
 	/// A process with this pid is running (`ps`, no `/proc`). The recorded start time is
 	/// not compared yet: its format outside Linux is still to be observed. A recycled
 	/// pid is caught later anyway: its socket no longer accepts connections.
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(target_os = "macos")]
 	fn isAlive(&self) -> bool
 	{
 		return std::process::Command::new("ps")
@@ -136,6 +134,23 @@ impl ClaudeLiveSession
 			.output()
 			.is_ok_and(|output| {
 				output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+			});
+	}
+
+	/// A process with this pid is running (`tasklist`, run without a shell). The
+	/// recorded start time is not compared yet (format under Windows to observe).
+	#[cfg(windows)]
+	fn isAlive(&self) -> bool
+	{
+		let pid = self.pid.to_string();
+		return std::process::Command::new("tasklist")
+			.args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
+			.stdin(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null())
+			.output()
+			.is_ok_and(|output| {
+				output.status.success()
+					&& String::from_utf8_lossy(&output.stdout).contains(&format!("\"{}\"", pid))
 			});
 	}
 
@@ -170,13 +185,7 @@ impl ClaudeLiveSession
 		payload.push_str(&line.to_string());
 		payload.push('\n');
 
-		let send = async {
-			let mut stream = UnixStream::connect(socketPath).await?;
-			stream.write_all(payload.as_bytes()).await?;
-			stream.shutdown().await?;
-			return Ok::<(), std::io::Error>(());
-		};
-		return match tokio::time::timeout(SEND_TIMEOUT, send).await
+		return match tokio::time::timeout(SEND_TIMEOUT, socket_send(socketPath, payload.as_bytes())).await
 		{
 			Ok(Ok(())) => Ok(()),
 			Ok(Err(err)) => Err(format!("envoi sur {} impossible : {}", socketPath, err)),
@@ -267,6 +276,27 @@ impl ClaudeLiveSession
 			}
 		}
 	}
+}
+
+/// Writes `payload` to the session's messaging socket, then closes it.
+#[cfg(unix)]
+async fn socket_send(path: &str, payload: &[u8]) -> std::io::Result<()>
+{
+	use tokio::io::AsyncWriteExt;
+	let mut stream = tokio::net::UnixStream::connect(path).await?;
+	stream.write_all(payload).await?;
+	stream.shutdown().await?;
+	return Ok(());
+}
+
+/// Messaging transport of Claude Code under Windows: still to be observed.
+#[cfg(windows)]
+async fn socket_send(_path: &str, _payload: &[u8]) -> std::io::Result<()>
+{
+	return Err(std::io::Error::new(
+		std::io::ErrorKind::Unsupported,
+		"canal claude-peer non pris en charge sous Windows",
+	));
 }
 
 /// `$CLAUDE_CONFIG_DIR/sessions`, or `~/.claude/sessions`.

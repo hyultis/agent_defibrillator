@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::net::UnixStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -22,7 +21,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// An open JSON-RPC connection to the daemon.
 pub struct CodexAppServer
 {
-	socket: WebSocketStream<UnixStream>,
+	socket: WebSocketStream<Stream>,
 	nextId: u64,
 }
 
@@ -37,7 +36,7 @@ impl CodexAppServer
 		{
 			return Ok(None);
 		};
-		let stream = match tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&path)).await
+		let stream = match tokio::time::timeout(CONNECT_TIMEOUT, stream_connect(&path)).await
 		{
 			Ok(Ok(stream)) => stream,
 			Ok(Err(err)) =>
@@ -215,6 +214,27 @@ impl CodexAppServer
 			}
 		}
 	}
+}
+
+#[cfg(unix)]
+type Stream = tokio::net::UnixStream;
+#[cfg(windows)]
+type Stream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+#[cfg(unix)]
+async fn stream_connect(path: &std::path::Path) -> std::io::Result<Stream>
+{
+	return tokio::net::UnixStream::connect(path).await;
+}
+
+/// Transport of the Codex daemon under Windows: still to be observed.
+#[cfg(windows)]
+async fn stream_connect(_path: &std::path::Path) -> std::io::Result<Stream>
+{
+	return Err(std::io::Error::new(
+		std::io::ErrorKind::Unsupported,
+		"démon codex non pris en charge sous Windows",
+	));
 }
 
 /// `$CODEX_HOME/app-server-control/app-server-control.sock`.

@@ -62,16 +62,13 @@ impl Registry
 			.map_err(|err| format!("impossible de créer {} : {}", configDir.display(), err))?;
 		// the configuration defines commands run by the server, and the folder holds
 		// the HTTP token, traces and pulse logs: user only
+		crate::install::mode_set(configDir, 0o700)
+			.map_err(|err| format!("droits de {} : {}", configDir.display(), err))?;
+		let file = configDir.join(format!("{}.json", CONFIG_NAME));
+		if file.exists()
 		{
-			use std::os::unix::fs::PermissionsExt;
-			std::fs::set_permissions(configDir, std::fs::Permissions::from_mode(0o700))
-				.map_err(|err| format!("droits de {} : {}", configDir.display(), err))?;
-			let file = configDir.join(format!("{}.json", CONFIG_NAME));
-			if file.exists()
-			{
-				std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
-					.map_err(|err| format!("droits de {} : {}", file.display(), err))?;
-			}
+			crate::install::mode_set(&file, 0o600)
+				.map_err(|err| format!("droits de {} : {}", file.display(), err))?;
 		}
 		let manager = HConfigManager::singleton();
 		manager.confPath_set(configDir.to_string_lossy().into_owned());
@@ -812,6 +809,7 @@ mod tests
 		let dir = std::env::temp_dir().join(format!("defib-test-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
 		let registry = Registry::new(&dir).expect("registry");
+		#[cfg(unix)]
 		{
 			use std::os::unix::fs::PermissionsExt;
 			let mode = std::fs::metadata(&dir).expect("dir").permissions().mode();

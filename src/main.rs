@@ -158,6 +158,7 @@ async fn serve_http(
 }
 
 /// Ctrl-C, or SIGTERM sent by systemd or launchd when the service stops.
+#[cfg(unix)]
 async fn shutdown_wait()
 {
 	let mut terminate =
@@ -173,6 +174,32 @@ async fn shutdown_wait()
 	tokio::select! {
 		_ = tokio::signal::ctrl_c() => {}
 		_ = terminate.recv() => {}
+	}
+	HTrace!((Level::NOTICE) "arrêt du serveur HTTP demandé");
+}
+
+/// Ctrl-C, or the console being closed (Ctrl-Break, closing, logoff, shutdown).
+#[cfg(windows)]
+async fn shutdown_wait()
+{
+	use tokio::signal::windows;
+	let (Ok(mut ctrlBreak), Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) = (
+		windows::ctrl_break(),
+		windows::ctrl_close(),
+		windows::ctrl_logoff(),
+		windows::ctrl_shutdown(),
+	)
+	else
+	{
+		let _ = tokio::signal::ctrl_c().await;
+		return;
+	};
+	tokio::select! {
+		_ = tokio::signal::ctrl_c() => {}
+		_ = ctrlBreak.recv() => {}
+		_ = close.recv() => {}
+		_ = logoff.recv() => {}
+		_ = shutdown.recv() => {}
 	}
 	HTrace!((Level::NOTICE) "arrêt du serveur HTTP demandé");
 }

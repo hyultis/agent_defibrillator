@@ -5,7 +5,6 @@
 //! entries Claude Desktop also loads, and Codex). `uninstall` undoes it all but the
 //! configuration folder.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +18,10 @@ mod systemd;
 use launchd as service;
 #[cfg(target_os = "linux")]
 use systemd as service;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as service;
 
 const MCP_NAME: &str = "agent_defibrillator";
 const BINARY_NAME: &str = "agent_defibrillator";
@@ -36,7 +39,7 @@ pub fn httpToken_ensure(configDir: &Path) -> Result<String, String>
 		if token.len() >= 32
 		{
 			// an existing token stays restricted to the user
-			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+			mode_set(&path, 0o600)
 				.map_err(|err| format!("droits de {} : {}", path.display(), err))?;
 			return Ok(token);
 		}
@@ -319,7 +322,7 @@ fn binary_install(layout: &Layout) -> Result<(), String>
 		let staging = binDir.join(format!(".{}.new", BINARY_NAME));
 		std::fs::copy(&current, &staging)
 			.map_err(|err| format!("copie vers {} impossible : {}", staging.display(), err))?;
-		std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+		mode_set(&staging, 0o755)
 			.map_err(|err| format!("droits de {} : {}", staging.display(), err))?;
 		std::fs::rename(&staging, &layout.binary).map_err(|err| {
 			format!(
@@ -349,8 +352,7 @@ fn binary_install(layout: &Layout) -> Result<(), String>
 		Err(_) =>
 		{}
 	}
-	std::os::unix::fs::symlink(BINARY_NAME, &layout.link)
-		.map_err(|err| format!("lien {} impossible : {}", layout.link.display(), err))?;
+	link_create(layout)?;
 	let inPath = std::env::var_os("PATH")
 		.is_some_and(|path| std::env::split_paths(&path).any(|dir| dir == binDir));
 	println!(
@@ -634,7 +636,7 @@ fn configFile_replace(path: &Path, content: &str, secret: bool) -> Result<(), St
 	{
 		if secret
 		{
-			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+			mode_set(&path, 0o600)
 				.map_err(|err| format!("droits de {} : {}", path.display(), err))?;
 		}
 		return Ok(());
@@ -643,7 +645,7 @@ fn configFile_replace(path: &Path, content: &str, secret: bool) -> Result<(), St
 	let mode = match std::fs::metadata(&path)
 	{
 		Ok(_) if secret => 0o600,
-		Ok(meta) => meta.permissions().mode() & 0o777,
+		Ok(meta) => mode_get(&meta),
 		Err(_) => 0o600,
 	};
 	if previous.is_some()
@@ -655,7 +657,6 @@ fn configFile_replace(path: &Path, content: &str, secret: bool) -> Result<(), St
 			.unwrap_or_default();
 		// created 0600 from the start (it may hold an older token), never overwritten
 		use std::io::Write;
-		use std::os::unix::fs::OpenOptionsExt;
 		let mut attempt = 1;
 		loop
 		{
@@ -664,10 +665,9 @@ fn configFile_replace(path: &Path, content: &str, secret: bool) -> Result<(), St
 				1 => PathBuf::from(format!("{}.bak-defib-{}", path.display(), stamp)),
 				n => PathBuf::from(format!("{}.bak-defib-{}-{}", path.display(), stamp, n)),
 			};
-			let created = std::fs::OpenOptions::new()
+			let created = options_get(0o600)
 				.write(true)
 				.create_new(true)
-				.mode(0o600)
 				.open(&backup);
 			match created
 			{
@@ -706,19 +706,79 @@ fn file_write(path: &Path, content: &str, mode: u32) -> Result<(), String>
 	let staging = path.with_file_name(format!(".{}.defib-tmp", name.to_string_lossy()));
 	{
 		use std::io::Write;
-		use std::os::unix::fs::OpenOptionsExt;
-		let mut file = std::fs::OpenOptions::new()
+		let mut file = options_get(mode)
 			.write(true)
 			.create(true)
 			.truncate(true)
-			.mode(mode)
 			.open(&staging)
 			.map_err(|err| format!("écriture de {} impossible : {}", staging.display(), err))?;
-		file.set_permissions(std::fs::Permissions::from_mode(mode))
+		mode_set(&staging, mode)
 			.and_then(|_| file.write_all(content.as_bytes()))
 			.and_then(|_| file.sync_all())
 			.map_err(|err| format!("écriture de {} impossible : {}", staging.display(), err))?;
 	}
 	return std::fs::rename(&staging, path)
 		.map_err(|err| format!("remplacement de {} impossible : {}", path.display(), err));
+}
+
+/// `defib` next to the binary: a relative symbolic link.
+#[cfg(unix)]
+fn link_create(layout: &Layout) -> Result<(), String>
+{
+	return std::os::unix::fs::symlink(BINARY_NAME, &layout.link)
+		.map_err(|err| format!("lien {} impossible : {}", layout.link.display(), err));
+}
+
+/// `defib` next to the binary: a copy (symbolic links need the developer mode).
+#[cfg(windows)]
+fn link_create(layout: &Layout) -> Result<(), String>
+{
+	return std::fs::copy(&layout.binary, &layout.link)
+		.map(|_| ())
+		.map_err(|err| format!("copie {} impossible : {}", layout.link.display(), err));
+}
+
+/// Unix rights of `path`. Windows: nothing to do, the user profile is private.
+pub fn mode_set(path: &Path, mode: u32) -> std::io::Result<()>
+{
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		return std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+	}
+	#[cfg(windows)]
+	{
+		let _ = (path, mode);
+		return Ok(());
+	}
+}
+
+/// Unix rights of a file (Windows: reported as private to the user).
+fn mode_get(meta: &std::fs::Metadata) -> u32
+{
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		return meta.permissions().mode() & 0o777;
+	}
+	#[cfg(windows)]
+	{
+		let _ = meta;
+		return 0o600;
+	}
+}
+
+/// Open options creating files with `mode` (unix).
+fn options_get(mode: u32) -> std::fs::OpenOptions
+{
+	#[cfg_attr(windows, allow(unused_mut))]
+	let mut options = std::fs::OpenOptions::new();
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::OpenOptionsExt;
+		options.mode(mode);
+	}
+	#[cfg(windows)]
+	let _ = mode;
+	return options;
 }

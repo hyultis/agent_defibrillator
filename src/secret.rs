@@ -1,18 +1,15 @@
 //! Secrets: HTTP token and the per session secret an agent proves its identity with.
 
-use std::io::Read;
-
 use sha2::{Digest, Sha256};
 
 /// Prefix of a session secret, so it is recognisable (and never taken for a key).
 pub const SESSION_PREFIX: &str = "defib_";
 
-/// 32 random bytes from the kernel, as 64 hex characters.
+/// 32 random bytes from the OS, as 64 hex characters.
 pub fn random_hex() -> Result<String, String>
 {
 	let mut bytes = [0u8; 32];
-	std::fs::File::open("/dev/urandom")
-		.and_then(|mut random| random.read_exact(&mut bytes))
+	getrandom::fill(&mut bytes)
 		.map_err(|err| format!("génération d'un secret impossible : {}", err))?;
 	return Ok(bytes.iter().map(|byte| format!("{:02x}", byte)).collect());
 }
