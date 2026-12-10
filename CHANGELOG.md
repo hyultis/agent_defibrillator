@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Windows: reinstalling or upgrading over a running server no longer leaves the
+  service stopped (the new server was started before the old one had released
+  its port).
+
 ## 1.2.0 — 2026-12-10
 
 - Windows 10/11 (x86_64), experimental: Claude Code / Claude Desktop sessions

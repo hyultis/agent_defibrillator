@@ -33,7 +33,7 @@ pub fn content_get(binary: &Path, configDir: &Path, port: u16, path: &str) -> St
 }
 
 /// (Re)starts the service from its freshly written unit file.
-pub fn start(_file: &Path) -> Result<(), String>
+pub fn start(_file: &Path, _port: u16) -> Result<(), String>
 {
 	systemctl(&["daemon-reload"])?;
 	systemctl(&["enable", NAME])?;

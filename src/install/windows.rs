@@ -95,9 +95,12 @@ pub fn content_get(binary: &Path, configDir: &Path, port: u16, _path: &str) -> S
 
 /// (Re)registers the task from its definition, then starts it. A running server
 /// (previous install) is stopped first, so the port is free.
-pub fn start(file: &Path) -> Result<(), String>
+pub fn start(file: &Path, port: u16) -> Result<(), String>
 {
 	let _ = schtasks(&["/End", "/TN", NAME]);
+	// `/End` returns before the previous server has exited: started too early, the
+	// new one finds the port taken, stops on error and the task does not restart it
+	portFree_wait(port)?;
 	// schtasks reads task XML as UTF-16: a converted copy next to the definition
 	let definition = std::fs::read_to_string(file)
 		.map_err(|err| format!("lecture de {} impossible : {}", file.display(), err))?;
@@ -117,6 +120,23 @@ pub fn start(file: &Path) -> Result<(), String>
 	let _ = std::fs::remove_file(&utf16);
 	created?;
 	return schtasks(&["/Run", "/TN", NAME]);
+}
+
+/// Waits (10 s at most) until nothing listens on the local service port.
+fn portFree_wait(port: u16) -> Result<(), String>
+{
+	for _ in 0..50
+	{
+		if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+		{
+			return Ok(());
+		}
+		std::thread::sleep(std::time::Duration::from_millis(200));
+	}
+	return Err(format!(
+		"le port {} reste occupé après l'arrêt de la tâche {} (un autre agent_defibrillator lancé à la main ?)",
+		port, NAME
+	));
 }
 
 /// Stops and deletes the task, then removes its definition.
