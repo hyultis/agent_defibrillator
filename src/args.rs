@@ -28,7 +28,8 @@ Avec une commande : configuration et tests sans client MCP.";
 pub struct Args
 {
 	/// Dossier de configuration (défaut : $XDG_CONFIG_HOME/agent_defibrillator ou
-	/// ~/.config/agent_defibrillator ; macOS : ~/Library/Application Support/agent_defibrillator)
+	/// ~/.config/agent_defibrillator ; macOS : ~/Library/Application Support/agent_defibrillator ;
+	/// Windows : %APPDATA%\agent_defibrillator)
 	#[arg(long, global = true, value_name = "DOSSIER")]
 	pub configDir: Option<PathBuf>,
 
@@ -105,9 +106,10 @@ pub enum Command
 	/// Fichier de configuration et son contenu
 	Config,
 
-	/// Installe pour l'utilisateur : binaire et lien `defib` dans ~/.local/bin, service
-	/// HTTP local avec jeton (systemd sous Linux, launchd sous macOS), déclaration dans
-	/// Claude Code / Claude Desktop et Codex
+	/// Installe pour l'utilisateur : binaire et commande `defib` (~/.local/bin ; Windows :
+	/// %LOCALAPPDATA%\Programs\agent_defibrillator, ajouté au PATH), service HTTP local
+	/// avec jeton (systemd sous Linux, launchd sous macOS, tâche planifiée sous
+	/// Windows), déclaration dans Claude Code / Claude Desktop et Codex
 	Install
 	{
 		/// Port local du service HTTP

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Windows 10/11 (x86_64), experimental: Claude Code / Claude Desktop sessions
+  woken through their named pipe, Codex through its daemon's AF_UNIX socket;
+  install in `%LOCALAPPDATA%\Programs\agent_defibrillator` (added to the user
+  PATH), server started at logon by a scheduled task (no administrator
+  rights), configuration in `%APPDATA%\agent_defibrillator`; release zip.
+  Tested in a Windows VM.
+- Claude Code caller recognized from its process on Windows too.
+- Resume commands run without a console window on Windows; `.cmd` / `.bat`
+  scripts are refused (they would go through `cmd.exe`).
+- CI on Windows (clippy and tests).
+
 ## 1.1.0 — 2026-12-10
 
 - The server recognizes the calling agent session: the Codex thread named in

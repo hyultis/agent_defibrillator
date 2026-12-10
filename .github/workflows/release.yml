@@ -88,7 +88,14 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             platform: aarch64-macos
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: x86_64-windows
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        # Git Bash on the Windows runner: the same scripts everywhere
+        shell: bash
     env:
       TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
@@ -118,14 +125,23 @@ jobs:
         run: |
           name="agent_defibrillator-$VERSION-$PLATFORM"
           mkdir "$name"
-          cp "target/$TARGET/release/agent_defibrillator" README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$name/"
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$name/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/$TARGET/release/agent_defibrillator.exe" "$name/"
+            7z a -tzip "$name.zip" "$name" > /dev/null
+            sha256sum "$name.zip" > "$name.zip.sha256"
+          else
+            cp "target/$TARGET/release/agent_defibrillator" "$name/"
+            tar czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.platform }}
-          path: agent_defibrillator-*.tar.gz*
+          path: |
+            agent_defibrillator-*.tar.gz*
+            agent_defibrillator-*.zip*
           if-no-files-found: error
 
   release:
