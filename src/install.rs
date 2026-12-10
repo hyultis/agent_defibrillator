@@ -199,6 +199,12 @@ pub fn uninstall(configDir: &Path) -> Result<(), String>
 		exe_remove(&layout.binary)?;
 		println!("[ok] {} supprimé", layout.binary.display());
 	}
+	#[cfg(windows)]
+	if let Some(binDir) = layout.binary.parent()
+		&& let Ok(true) = service::userPath_remove(binDir)
+	{
+		println!("[ok] {} retiré du PATH utilisateur", binDir.display());
+	}
 	println!(
 		"\nDésinstallé. Configuration et jeton conservés dans {} (à supprimer à la main si besoin).",
 		layout.configDir.display()
@@ -343,8 +349,21 @@ fn binary_install(layout: &Layout) -> Result<(), String>
 		{}
 	}
 	link_create(layout)?;
+	// Windows: our folder is never in PATH, added to the user's own
+	#[cfg(windows)]
+	{
+		let note = match service::userPath_add(binDir)
+		{
+			Ok(true) => " (dossier ajouté au PATH utilisateur : ouvrir un nouveau terminal)",
+			Ok(false) => "",
+			Err(_) => " (PATH utilisateur non modifié : ajouter ce dossier pour taper `defib`)",
+		};
+		println!("[ok] commande : {}{}", layout.link.display(), note);
+	}
+	#[cfg(unix)]
 	let inPath = std::env::var_os("PATH")
 		.is_some_and(|path| std::env::split_paths(&path).any(|dir| dir == binDir));
+	#[cfg(unix)]
 	println!(
 		"[ok] commande : {}{}",
 		layout.link.display(),

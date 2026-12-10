@@ -210,3 +210,169 @@ fn xml_escape(text: &str) -> String
 		.replace('>', "&gt;")
 		.replace('"', "&quot;");
 }
+
+/// Adds `dir` to the user's PATH (`HKCU\Environment`), unless already there.
+/// `Ok(true)` when added. Running programs keep their PATH: new terminals see it.
+pub fn userPath_add(dir: &Path) -> Result<bool, String>
+{
+	let entry = dir.display().to_string();
+	let (current, kind) = userPath_read()?;
+	if current
+		.split(';')
+		.any(|existing| pathEntry_same(existing, &entry))
+	{
+		return Ok(false);
+	}
+	let updated = if current.trim().is_empty()
+	{
+		entry
+	}
+	else
+	{
+		format!("{};{}", current.trim_end_matches(';'), entry)
+	};
+	userPath_write(&updated, kind)?;
+	return Ok(true);
+}
+
+/// Removes `dir` from the user's PATH. `Ok(true)` when it was there.
+pub fn userPath_remove(dir: &Path) -> Result<bool, String>
+{
+	let entry = dir.display().to_string();
+	let (current, kind) = userPath_read()?;
+	let kept: Vec<&str> = current
+		.split(';')
+		.filter(|existing| !pathEntry_same(existing, &entry))
+		.collect();
+	let updated = kept.join(";");
+	if updated == current
+	{
+		return Ok(false);
+	}
+	userPath_write(&updated, kind)?;
+	return Ok(true);
+}
+
+/// Same PATH entry: case and trailing separators ignored.
+fn pathEntry_same(a: &str, b: &str) -> bool
+{
+	let clean = |text: &str| text.trim().trim_end_matches(['\\', '/']).to_lowercase();
+	return !a.trim().is_empty() && clean(a) == clean(b);
+}
+
+fn wide(text: &str) -> Vec<u16>
+{
+	return text.encode_utf16().chain(std::iter::once(0)).collect();
+}
+
+/// Raw user PATH (variables not expanded) and its registry type; empty if unset.
+fn userPath_read() -> Result<(String, u32), String>
+{
+	use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+	use windows_sys::Win32::System::Registry::{
+		HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, RegCloseKey, RegOpenKeyExW,
+		RegQueryValueExW,
+	};
+	let subkey = wide("Environment");
+	let name = wide("Path");
+	let mut key: HKEY = std::ptr::null_mut();
+	// SAFETY: null-terminated UTF-16 strings, out pointers to locals, key closed
+	unsafe {
+		if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) != ERROR_SUCCESS
+		{
+			return Err("lecture du PATH utilisateur impossible".to_string());
+		}
+		let mut kind = 0u32;
+		let mut size = 0u32;
+		let status = RegQueryValueExW(
+			key,
+			name.as_ptr(),
+			std::ptr::null(),
+			&mut kind,
+			std::ptr::null_mut(),
+			&mut size,
+		);
+		if status == ERROR_FILE_NOT_FOUND
+		{
+			RegCloseKey(key);
+			return Ok((String::new(), REG_EXPAND_SZ));
+		}
+		let mut buffer = vec![0u16; (size as usize).div_ceil(2) + 1];
+		let mut bytes = (buffer.len() * 2) as u32;
+		let status = RegQueryValueExW(
+			key,
+			name.as_ptr(),
+			std::ptr::null(),
+			&mut kind,
+			buffer.as_mut_ptr().cast(),
+			&mut bytes,
+		);
+		RegCloseKey(key);
+		if status != ERROR_SUCCESS
+		{
+			return Err("lecture du PATH utilisateur impossible".to_string());
+		}
+		buffer.truncate(bytes as usize / 2);
+		while buffer.last() == Some(&0)
+		{
+			buffer.pop();
+		}
+		return Ok((String::from_utf16_lossy(&buffer), kind));
+	}
+}
+
+/// Writes the user PATH with its type, then tells running programs (Explorer) that
+/// the environment changed.
+fn userPath_write(value: &str, kind: u32) -> Result<(), String>
+{
+	use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+	use windows_sys::Win32::System::Registry::{
+		HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+	};
+	use windows_sys::Win32::UI::WindowsAndMessaging::{
+		HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+	};
+	let subkey = wide("Environment");
+	let name = wide("Path");
+	let data = wide(value);
+	let mut key: HKEY = std::ptr::null_mut();
+	// SAFETY: null-terminated UTF-16 strings, sizes in bytes of the buffers passed,
+	// key closed
+	unsafe {
+		if RegOpenKeyExW(
+			HKEY_CURRENT_USER,
+			subkey.as_ptr(),
+			0,
+			KEY_SET_VALUE,
+			&mut key,
+		) != ERROR_SUCCESS
+		{
+			return Err("écriture du PATH utilisateur impossible".to_string());
+		}
+		let status = RegSetValueExW(
+			key,
+			name.as_ptr(),
+			0,
+			kind,
+			data.as_ptr().cast(),
+			(data.len() * 2) as u32,
+		);
+		RegCloseKey(key);
+		if status != ERROR_SUCCESS
+		{
+			return Err("écriture du PATH utilisateur impossible".to_string());
+		}
+		let environment = wide("Environment");
+		let mut result = 0usize;
+		SendMessageTimeoutW(
+			HWND_BROADCAST,
+			WM_SETTINGCHANGE,
+			0,
+			environment.as_ptr() as isize,
+			SMTO_ABORTIFHUNG,
+			5000,
+			&mut result,
+		);
+	}
+	return Ok(());
+}
