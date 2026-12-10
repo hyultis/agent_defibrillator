@@ -769,18 +769,35 @@ impl Registry
 fn path_normalize(path: &str) -> String
 {
 	return std::fs::canonicalize(path)
-		.map(|path| path.to_string_lossy().into_owned())
+		.map(|path| verbatim_strip(&path.to_string_lossy()))
 		.unwrap_or_else(|_| {
-			let trimmed = path.trim_end_matches('/');
-			if trimmed.is_empty()
+			let trimmed = path.trim_end_matches(std::path::is_separator);
+			if trimmed.is_empty() || trimmed.ends_with(':')
 			{
-				"/".to_string()
+				// `/`, or a Windows drive root (`C:\`)
+				path.chars().take(trimmed.len() + 1).collect()
 			}
 			else
 			{
 				trimmed.to_string()
 			}
 		});
+}
+
+/// Windows `canonicalize` gives verbatim paths (`\\?\C:\…`, `\\?\UNC\…`): back to
+/// the usual form, the one agents report.
+fn verbatim_strip(path: &str) -> String
+{
+	if let Some(rest) = path.strip_prefix(r"\\?\UNC\")
+	{
+		return format!(r"\\{}", rest);
+	}
+	if let Some(rest) = path.strip_prefix(r"\\?\")
+		&& rest.as_bytes().get(1) == Some(&b':')
+	{
+		return rest.to_string();
+	}
+	return path.to_string();
 }
 
 fn json_from<T: Serialize>(value: &T) -> Result<JsonValue, String>
@@ -797,12 +814,25 @@ mod tests
 {
 	use super::*;
 
+	#[test]
+	fn verbatim_paths_are_stripped()
+	{
+		assert_eq!(verbatim_strip(r"\\?\C:\Users\a"), r"C:\Users\a");
+		assert_eq!(verbatim_strip(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
+		assert_eq!(verbatim_strip(r"\\?\Volume{1}\x"), r"\\?\Volume{1}\x");
+		assert_eq!(verbatim_strip("/home/a"), "/home/a");
+	}
+
+	#[cfg(unix)]
 	fn session(sessionId: &str) -> Session
 	{
 		return Session::new("codex", sessionId, "/tmp", "");
 	}
 
 	// one test: the Hconfig manager is a process wide singleton
+	// unix paths (`/tmp`…): Windows paths and their normalization come with the
+	// installer (jalon 3 of the `windows` plan)
+	#[cfg(unix)]
 	#[test]
 	fn registry_rules()
 	{

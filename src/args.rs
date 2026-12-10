@@ -252,24 +252,45 @@ impl Args
 		// macOS: the usual place of application data, whatever XDG_CONFIG_HOME says
 		#[cfg(target_os = "macos")]
 		{
-			let home = std::env::var_os("HOME").ok_or("HOME n'est pas défini : utiliser --config-dir")?;
-			return Ok(PathBuf::from(home)
+			let home = home_get().ok_or("HOME n'est pas défini : utiliser --config-dir")?;
+			return Ok(home
 				.join("Library")
 				.join("Application Support")
 				.join("agent_defibrillator"));
 		}
-		#[cfg(not(target_os = "macos"))]
+		// Windows: %APPDATA% (roaming application data)
+		#[cfg(windows)]
+		{
+			let appData = std::env::var_os("APPDATA")
+				.filter(|value| !value.is_empty())
+				.ok_or("APPDATA n'est pas défini : utiliser --config-dir")?;
+			return Ok(PathBuf::from(appData).join("agent_defibrillator"));
+		}
+		#[cfg(not(any(target_os = "macos", windows)))]
 		{
 			if let Some(xdg) =
 				std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
 			{
 				return Ok(PathBuf::from(xdg).join("agent_defibrillator"));
 			}
-			let home = std::env::var_os("HOME")
+			let home = home_get()
 				.ok_or("ni XDG_CONFIG_HOME ni HOME ne sont définis : utiliser --config-dir")?;
-			return Ok(PathBuf::from(home)
-				.join(".config")
-				.join("agent_defibrillator"));
+			return Ok(home.join(".config").join("agent_defibrillator"));
 		}
 	}
+}
+
+/// The user's home folder: `$HOME`, or under Windows `%USERPROFILE%`.
+pub fn home_get() -> Option<PathBuf>
+{
+	if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty())
+	{
+		return Some(PathBuf::from(home));
+	}
+	#[cfg(windows)]
+	if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty())
+	{
+		return Some(PathBuf::from(profile));
+	}
+	return None;
 }

@@ -77,13 +77,13 @@ impl Layout
 {
 	fn get(configDir: &Path) -> Result<Layout, String>
 	{
-		let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME n'est pas défini")?);
+		let home = crate::args::home_get().ok_or("dossier personnel introuvable (HOME)")?;
 		let configDir = std::path::absolute(configDir)
 			.map_err(|err| format!("dossier de configuration {} : {}", configDir.display(), err))?;
 		let binDir = home.join(".local").join("bin");
 		return Ok(Layout {
-			binary: binDir.join(BINARY_NAME),
-			link: binDir.join(LINK_NAME),
+			binary: binDir.join(format!("{}{}", BINARY_NAME, std::env::consts::EXE_SUFFIX)),
+			link: binDir.join(format!("{}{}", LINK_NAME, std::env::consts::EXE_SUFFIX)),
 			serviceFile: service::file_get(&home),
 			configDir,
 			home,

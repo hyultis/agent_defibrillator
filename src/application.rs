@@ -128,16 +128,22 @@ pub fn executable_find(command: &str) -> Option<PathBuf>
 	{
 		return Path::new(command).is_file().then(|| PathBuf::from(command));
 	}
+	// Windows: the native executable first (`claude.exe`), then the name as given
+	// (a `.cmd` script found this way is refused when launched)
+	#[cfg(windows)]
+	let names = [format!("{}.exe", command), command.to_string()];
+	#[cfg(not(windows))]
+	let names = [command.to_string()];
 	if let Some(path) = std::env::var_os("PATH")
 		&& let Some(found) = std::env::split_paths(&path)
-			.map(|dir| dir.join(command))
+			.flat_map(|dir| names.iter().map(move |name| dir.join(name)))
 			.find(|file| file.is_file())
 	{
 		return Some(found);
 	}
 	if command == "claude"
 	{
-		return claudeDesktop_find(Path::new(&std::env::var_os("HOME")?));
+		return claudeDesktop_find(&crate::args::home_get()?);
 	}
 	return None;
 }

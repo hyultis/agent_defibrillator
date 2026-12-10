@@ -197,5 +197,5 @@ pub fn codexHome_get() -> Option<PathBuf>
 	{
 		return Some(PathBuf::from(dir));
 	}
-	return Some(PathBuf::from(std::env::var_os("HOME")?).join(".codex"));
+	return Some(crate::args::home_get()?.join(".codex"));
 }

@@ -2,6 +2,7 @@
 # code already released), and the checks the release workflow runs before building.
 # Linux and macOS: clippy, tests, and an end-to-end install in a throwaway HOME
 # (macOS installs the real launchd agent; Linux runners have no user systemd).
+# Windows: clippy and tests only, until its installer exists.
 name: ci
 
 on:
@@ -36,6 +37,8 @@ jobs:
             e2e: no-service
           - os: macos-latest
             e2e: service
+          - os: windows-latest
+            e2e: none
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -52,6 +55,7 @@ jobs:
         run: cargo test --locked
 
       - name: End-to-end install
+        if: matrix.e2e != 'none'
         run: |
           cargo build --locked
           .github/scripts/e2e.sh target/debug/agent_defibrillator ${{ matrix.e2e }}

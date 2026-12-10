@@ -289,14 +289,39 @@ async fn socket_send(path: &str, payload: &[u8]) -> std::io::Result<()>
 	return Ok(());
 }
 
-/// Messaging transport of Claude Code under Windows: still to be observed.
+/// Writes `payload` to the session's messaging pipe (`\\.\pipe\LOCAL\cc-msg-…`,
+/// observed in a Windows VM), then closes it. A busy pipe is retried briefly.
 #[cfg(windows)]
-async fn socket_send(_path: &str, _payload: &[u8]) -> std::io::Result<()>
+async fn socket_send(path: &str, payload: &[u8]) -> std::io::Result<()>
 {
-	return Err(std::io::Error::new(
-		std::io::ErrorKind::Unsupported,
-		"canal claude-peer non pris en charge sous Windows",
-	));
+	use tokio::io::AsyncWriteExt;
+	use tokio::net::windows::named_pipe::ClientOptions;
+	// only a named pipe: the path comes from a file, never open anything else
+	if !path.starts_with(r"\\.\pipe\")
+	{
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::InvalidInput,
+			"chemin de messagerie qui n'est pas un pipe nommé",
+		));
+	}
+	const ERROR_PIPE_BUSY: i32 = 231;
+	let mut attempt = 0;
+	let mut pipe = loop
+	{
+		match ClientOptions::new().read(false).open(path)
+		{
+			Ok(pipe) => break pipe,
+			Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 20 =>
+			{
+				attempt += 1;
+				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+			}
+			Err(err) => return Err(err),
+		}
+	};
+	pipe.write_all(payload).await?;
+	pipe.flush().await?;
+	return Ok(());
 }
 
 /// `$CLAUDE_CONFIG_DIR/sessions`, or `~/.claude/sessions`.
@@ -306,9 +331,5 @@ fn sessionsDir_get() -> Option<PathBuf>
 	{
 		return Some(PathBuf::from(dir).join("sessions"));
 	}
-	return Some(
-		PathBuf::from(std::env::var_os("HOME")?)
-			.join(".claude")
-			.join("sessions"),
-	);
+	return Some(crate::args::home_get()?.join(".claude").join("sessions"));
 }

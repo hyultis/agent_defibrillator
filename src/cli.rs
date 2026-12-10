@@ -249,11 +249,17 @@ impl<'a> ApplicationTarget<'a>
 			{
 				Some(found) if self.application.channel == Channel::ClaudePeer =>
 				{
-					format!(", ouverte : {}", found.detail)
+					format!("ouverte : {}", found.detail)
 				}
 				_ => String::new(),
 			};
-			println!("  {} [{}{}]", key, session.flags_label().trim(), state);
+			let flags = session.flags_label().trim().to_string();
+			let label = [flags.as_str(), state.as_str()]
+				.into_iter()
+				.filter(|part| !part.is_empty())
+				.collect::<Vec<_>>()
+				.join(", ");
+			println!("  {} [{}]", key, label);
 			println!("    sessionId : {}", session.sessionId);
 			println!("    dossier   : {}", session.cwd);
 			if !session.description.is_empty()

@@ -27,3 +27,6 @@ time = { version = "0.3.55", features = ["formatting", "macros"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 toml_edit = "0.25.21"
+
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1"
