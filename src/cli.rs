@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::application::Application;
 use crate::args::{Command, KeysAction, SessionAction, Switch};
@@ -574,7 +574,7 @@ async fn doctor(registry: &Registry, configDir: &Path) -> Result<(), String>
 			);
 			continue;
 		}
-		match executable_find(&application.command)
+		match crate::application::executable_find(&application.command)
 		{
 			Some(path) => report(
 				true,
@@ -674,16 +674,4 @@ async fn doctor(registry: &Registry, configDir: &Path) -> Result<(), String>
 		return Ok(());
 	}
 	return Err(format!("{} problème(s) détecté(s)", problems));
-}
-
-/// `command` itself when it contains a `/`, otherwise its first match in `PATH`.
-fn executable_find(command: &str) -> Option<PathBuf>
-{
-	if command.contains('/')
-	{
-		return Path::new(command).is_file().then(|| PathBuf::from(command));
-	}
-	return std::env::split_paths(&std::env::var_os("PATH")?)
-		.map(|dir| dir.join(command))
-		.find(|path| path.is_file());
 }

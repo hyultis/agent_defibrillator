@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
@@ -119,6 +120,76 @@ fn placeholders_expand(template: &str, values: &[(&str, &str)]) -> Result<String
 	return Ok(result);
 }
 
+/// Path of `command`: itself when it contains a `/`, else its first match in `PATH`,
+/// else, for `claude`, the CLI bundled with Claude Desktop (not in `PATH`).
+pub fn executable_find(command: &str) -> Option<PathBuf>
+{
+	if command.contains('/')
+	{
+		return Path::new(command).is_file().then(|| PathBuf::from(command));
+	}
+	if let Some(path) = std::env::var_os("PATH")
+		&& let Some(found) = std::env::split_paths(&path)
+			.map(|dir| dir.join(command))
+			.find(|file| file.is_file())
+	{
+		return Some(found);
+	}
+	if command == "claude"
+	{
+		return claudeDesktop_find(Path::new(&std::env::var_os("HOME")?));
+	}
+	return None;
+}
+
+/// `claude` CLI bundled with Claude Desktop, most recent first:
+/// `claude-code/<version>/<build>/claude`, or on macOS
+/// `claude-code/<version>/<build>/claude.app/Contents/MacOS/claude`.
+pub fn claudeDesktop_find(home: &Path) -> Option<PathBuf>
+{
+	#[cfg(target_os = "macos")]
+	let desktopDir = home
+		.join("Library")
+		.join("Application Support")
+		.join("Claude");
+	#[cfg(not(target_os = "macos"))]
+	let desktopDir = home.join(".config").join("Claude");
+	return claudeBundled_find(&desktopDir.join("claude-code"));
+}
+
+fn claudeBundled_find(bundled: &Path) -> Option<PathBuf>
+{
+	let mut candidates: Vec<PathBuf> = std::fs::read_dir(bundled)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.flat_map(|version| {
+			std::fs::read_dir(version.path())
+				.into_iter()
+				.flatten()
+				.flatten()
+		})
+		.flat_map(|build| {
+			let build = build.path();
+			[
+				build.join("claude"),
+				build
+					.join("claude.app")
+					.join("Contents")
+					.join("MacOS")
+					.join("claude"),
+			]
+		})
+		.filter(|file| file.is_file())
+		.collect();
+	candidates.sort_by_key(|file| {
+		std::fs::metadata(file)
+			.and_then(|meta| meta.modified())
+			.ok()
+	});
+	return candidates.pop();
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -150,5 +221,28 @@ mod tests
 		{
 			assert!(application.args_build(&[]).is_ok());
 		}
+	}
+
+	#[test]
+	fn claude_bundled_is_found_plain_or_in_app()
+	{
+		let dir = std::env::temp_dir().join(format!("defib_bundled_{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		assert_eq!(claudeBundled_find(&dir), None);
+		let app = dir
+			.join("2.1.341")
+			.join("1c69b9ed500a")
+			.join("claude.app")
+			.join("Contents")
+			.join("MacOS");
+		std::fs::create_dir_all(&app).unwrap();
+		std::fs::write(app.join("claude"), "").unwrap();
+		assert_eq!(claudeBundled_find(&dir), Some(app.join("claude")));
+		let plain = dir.join("2.1.300").join("abc");
+		std::fs::create_dir_all(&plain).unwrap();
+		std::fs::write(plain.join("claude"), "").unwrap();
+		let found = claudeBundled_find(&dir).unwrap();
+		assert!(found == app.join("claude") || found == plain.join("claude"));
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

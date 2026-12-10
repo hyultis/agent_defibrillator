@@ -33,11 +33,12 @@ It stops at the first failure, before anything is tagged or published:
 - neither the tag nor a release (draft included) exists yet;
 - `CHANGELOG.md` has a dated `## <version> — YYYY-MM-DD` section, used as the
   release notes;
-- the `ci` checks: dependency audit (RustSec), clippy, tests.
+- the `ci` checks: dependency audit (RustSec), then clippy, tests and an
+  end-to-end install on Linux and macOS.
 
-It then builds a static Linux x86_64 binary (musl) and attaches the archive and
-its SHA-256 to the release. A version with a suffix (`-rc1`) is marked as a
-pre-release.
+It then builds a static Linux x86_64 binary (musl) and a macOS Apple Silicon
+binary, and attaches each archive and its SHA-256 to the release. A version
+with a suffix (`-rc1`) is marked as a pre-release.
 
 ## When something fails
 

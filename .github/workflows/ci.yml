@@ -1,10 +1,12 @@
 # Checks of every push and pull request, a weekly dependency audit (new advisories on
 # code already released), and the checks the release workflow runs before building.
+# Linux and macOS: clippy, tests, and an end-to-end install in a throwaway HOME
+# (macOS installs the real launchd agent; Linux runners have no user systemd).
 name: ci
 
 on:
   push:
-    branches: [master]
+    branches: [master, "plan/**", "fix/**"]
   pull_request:
   schedule:
     - cron: "17 6 * * 1"
@@ -14,8 +16,27 @@ permissions:
   contents: read
 
 jobs:
-  checks:
+  audit:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Audit dependencies (RustSec)
+        # vulnerabilities, unsound and yanked crates fail; unmaintained ones only warn
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --deny yanked --deny unsound
+
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            e2e: no-service
+          - os: macos-latest
+            e2e: service
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
@@ -24,14 +45,13 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
 
-      - name: Audit dependencies (RustSec)
-        # vulnerabilities, unsound and yanked crates fail; unmaintained ones only warn
-        run: |
-          cargo install cargo-audit --locked
-          cargo audit --deny yanked --deny unsound
-
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Tests
         run: cargo test --locked
+
+      - name: End-to-end install
+        run: |
+          cargo build --locked
+          .github/scripts/e2e.sh target/debug/agent_defibrillator ${{ matrix.e2e }}

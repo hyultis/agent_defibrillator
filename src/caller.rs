@@ -7,7 +7,7 @@
 //! - Claude Code sends nothing of the kind: the process is found instead (HTTP: the
 //!   loopback TCP connection leads to the process owning its client end; stdio: the
 //!   parent process), then the session in `~/.claude/sessions/<pid>.json`. Linux
-//!   only for now (`/proc`).
+//!   (`/proc`) and macOS (`lsof`, `ps`); not Windows yet.
 //!
 //! Otherwise nothing is recognized and the caller proves itself with its secret.
 
@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use crate::channel::Channel;
 
 /// Parents walked up from the calling process to find the agent session.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ANCESTORS_MAX: usize = 4;
 
 /// An agent session recognized from the calling process.
@@ -76,7 +76,7 @@ pub fn stdio_identify() -> Option<Identified>
 }
 
 /// The process (or the closest parent) that is an agent session.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn session_fromProcess(pid: u32) -> Option<Identified>
 {
 	let claude = crate::channel::claude_peer::ClaudeLiveSession::all_get();
@@ -101,7 +101,7 @@ fn session_fromProcess(pid: u32) -> Option<Identified>
 	return None;
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn session_fromProcess(_pid: u32) -> Option<Identified>
 {
 	return None;
@@ -150,9 +150,76 @@ fn pid_fromConnection(peer: SocketAddr, serverPort: u16) -> Option<u32>
 	return None;
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Pid of the process owning the client end `peer` of a connection to `serverPort`:
+/// `lsof` lists both ends of the connection, the client one is kept.
+#[cfg(target_os = "macos")]
+fn pid_fromConnection(peer: SocketAddr, serverPort: u16) -> Option<u32>
+{
+	let output = std::process::Command::new("/usr/sbin/lsof")
+		.args(["-nP", "-sTCP:ESTABLISHED", "-Fpn"])
+		.arg(format!("-iTCP:{}", peer.port()))
+		.stdin(std::process::Stdio::null())
+		.stderr(std::process::Stdio::null())
+		.output()
+		.ok()?;
+	return lsof_clientFind(
+		&String::from_utf8_lossy(&output.stdout),
+		peer.port(),
+		serverPort,
+	);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn pid_fromConnection(_peer: SocketAddr, _serverPort: u16) -> Option<u32>
 {
+	return None;
+}
+
+/// Parent pid, from `ps`.
+#[cfg(target_os = "macos")]
+fn parent_get(pid: u32) -> Option<u32>
+{
+	let output = std::process::Command::new("/bin/ps")
+		.args(["-o", "ppid=", "-p"])
+		.arg(pid.to_string())
+		.stdin(std::process::Stdio::null())
+		.stderr(std::process::Stdio::null())
+		.output()
+		.ok()?;
+	return String::from_utf8_lossy(&output.stdout).trim().parse().ok();
+}
+
+/// In `lsof -Fpn` output (`p<pid>` then `n<local>-><remote>` lines), the process
+/// whose loopback local port is `peerPort` and remote port `serverPort`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn lsof_clientFind(output: &str, peerPort: u16, serverPort: u16) -> Option<u32>
+{
+	let mut pid = None;
+	for line in output.lines()
+	{
+		if let Some(value) = line.strip_prefix('p')
+		{
+			pid = value.parse::<u32>().ok();
+			continue;
+		}
+		let Some((local, remote)) = line
+			.strip_prefix('n')
+			.and_then(|name| name.split_once("->"))
+		else
+		{
+			continue;
+		};
+		let port_get = |endpoint: &str| {
+			endpoint
+				.rsplit_once(':')
+				.and_then(|(_, port)| port.parse::<u16>().ok())
+		};
+		let isLoopback = local.starts_with("127.") || local.starts_with("[::1]");
+		if isLoopback && port_get(local) == Some(peerPort) && port_get(remote) == Some(serverPort)
+		{
+			return pid;
+		}
+	}
 	return None;
 }
 
@@ -198,12 +265,13 @@ fn address_isLoopback(address: &str) -> bool
 	};
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests
 {
 	use super::*;
 
 	#[test]
+	#[cfg(target_os = "linux")]
 	fn proc_net_endpoints_are_read()
 	{
 		assert_eq!(endpoint_split("0100007F:223E"), Some(("0100007F", 8766)));
@@ -213,6 +281,19 @@ mod tests
 	}
 
 	#[test]
+	fn lsof_client_end_is_kept()
+	{
+		let output = "p100\nf9\nn127.0.0.1:8766->127.0.0.1:52000\np200\nf21\nn127.0.0.1:52000->127.0.0.1:8766\n";
+		assert_eq!(lsof_clientFind(output, 52000, 8766), Some(200));
+		assert_eq!(
+			lsof_clientFind("p300\nf4\nn[::1]:52001->[::1]:8766\n", 52001, 8766),
+			Some(300)
+		);
+		assert_eq!(lsof_clientFind(output, 52000, 9999), None);
+	}
+
+	#[test]
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	fn own_connection_leads_to_own_process()
 	{
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");

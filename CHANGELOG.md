@@ -1,14 +1,20 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-10
 
 - The server recognizes the calling agent session: the Codex thread named in
   each request (`_meta.threadId`, Codex 0.160 and later), or the Claude Code
-  session found from its process (Linux: the local connection, or the parent
-  of a stdio server). `from` is no longer needed, so an agent no longer loses its identity when it compacts its
-  context. Otherwise, the secret still works and the error says to register
-  again. A recognized caller can only register for its own session and
-  directory.
+  session found from its process (Linux and macOS: the local connection, or
+  the parent of a stdio server). `from` is no longer needed, so an agent no
+  longer loses its identity when it compacts its context. Otherwise, the
+  secret still works and the error says to register again. A recognized
+  caller can only register for its own session and directory.
+- macOS (Apple Silicon), experimental: launchd user agent, configuration in
+  `~/Library/Application Support/agent_defibrillator`, release binary. Install
+  and waking between Codex and Claude Desktop tested in a macOS VM.
+- The resume fallback finds the `claude` bundled with Claude Desktop when it is
+  not in `PATH` (on macOS, inside `claude.app`).
+- CI on Linux and macOS, with an end-to-end install in a throwaway HOME.
 
 ## 1.0.0 — 2026-12-07
 
