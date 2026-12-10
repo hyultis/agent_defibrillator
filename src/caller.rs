@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use crate::channel::Channel;
 
 /// Parents walked up from the calling process to find the agent session.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const ANCESTORS_MAX: usize = 4;
 
 /// An agent session recognized from the calling process.
@@ -69,14 +69,14 @@ pub fn stdio_identify() -> Option<Identified>
 	{
 		return session_fromProcess(std::os::unix::process::parent_id());
 	}
-	#[cfg(not(unix))]
+	#[cfg(windows)]
 	{
-		return None;
+		return parent_get(std::process::id()).and_then(session_fromProcess);
 	}
 }
 
 /// The process (or the closest parent) that is an agent session.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn session_fromProcess(pid: u32) -> Option<Identified>
 {
 	let claude = crate::channel::claude_peer::ClaudeLiveSession::all_get();
@@ -101,7 +101,7 @@ fn session_fromProcess(pid: u32) -> Option<Identified>
 	return None;
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn session_fromProcess(_pid: u32) -> Option<Identified>
 {
 	return None;
@@ -169,10 +169,105 @@ fn pid_fromConnection(peer: SocketAddr, serverPort: u16) -> Option<u32>
 	);
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Pid of the process owning the client end `peer` of a loopback IPv4 connection to
+/// `serverPort`, from the TCP table with owners (`GetExtendedTcpTable`).
+#[cfg(windows)]
+fn pid_fromConnection(peer: SocketAddr, serverPort: u16) -> Option<u32>
+{
+	use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+	use windows_sys::Win32::NetworkManagement::IpHelper::{
+		GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
+	};
+	use windows_sys::Win32::Networking::WinSock::AF_INET;
+	if !peer.ip().is_loopback() || !peer.is_ipv4()
+	{
+		return None;
+	}
+	let mut size = 0u32;
+	let mut buffer: Vec<u32> = Vec::new();
+	// the table may grow between the size query and the read: a few attempts
+	for _ in 0..4
+	{
+		// SAFETY: `buffer` holds `size` bytes (u32 aligned, as the table)
+		let status = unsafe {
+			GetExtendedTcpTable(
+				buffer.as_mut_ptr().cast(),
+				&mut size,
+				0,
+				u32::from(AF_INET),
+				TCP_TABLE_OWNER_PID_CONNECTIONS,
+				0,
+			)
+		};
+		if status == NO_ERROR
+		{
+			break;
+		}
+		if status != ERROR_INSUFFICIENT_BUFFER
+		{
+			return None;
+		}
+		buffer = vec![0u32; (size as usize).div_ceil(4)];
+	}
+	let count = *buffer.first()? as usize;
+	let rowWords = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
+	if buffer.len() < 1 + count * rowWords
+	{
+		return None;
+	}
+	// SAFETY: `count` rows follow the count, within the buffer (checked above)
+	let rows = unsafe {
+		std::slice::from_raw_parts(buffer[1..].as_ptr().cast::<MIB_TCPROW_OWNER_PID>(), count)
+	};
+	let port = |raw: u32| u16::from_be(raw as u16);
+	return rows
+		.iter()
+		.find(|row| {
+			port(row.dwLocalPort) == peer.port()
+				&& port(row.dwRemotePort) == serverPort
+				&& (row.dwLocalAddr & 0xFF) == 127
+		})
+		.map(|row| row.dwOwningPid);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn pid_fromConnection(_peer: SocketAddr, _serverPort: u16) -> Option<u32>
 {
 	return None;
+}
+
+/// Parent pid, from a snapshot of the processes (`CreateToolhelp32Snapshot`).
+#[cfg(windows)]
+fn parent_get(pid: u32) -> Option<u32>
+{
+	use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+	use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+		CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+		TH32CS_SNAPPROCESS,
+	};
+	// SAFETY: snapshot handle checked then closed; `entry` sized as required
+	unsafe {
+		let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		if snapshot == INVALID_HANDLE_VALUE
+		{
+			return None;
+		}
+		let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+		entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+		let mut parent = None;
+		let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+		while more
+		{
+			if entry.th32ProcessID == pid
+			{
+				parent = Some(entry.th32ParentProcessID);
+				break;
+			}
+			more = Process32NextW(snapshot, &mut entry) != 0;
+		}
+		CloseHandle(snapshot);
+		return parent;
+	}
 }
 
 /// Parent pid, from `ps`.
@@ -293,7 +388,7 @@ mod tests
 	}
 
 	#[test]
-	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 	fn own_connection_leads_to_own_process()
 	{
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
