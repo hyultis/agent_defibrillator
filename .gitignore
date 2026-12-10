@@ -1,3 +1,6 @@
 .directory
 ia_workflows/
 /target
+# macOS : métadonnées sur les dossiers partagés
+._*
+.DS_Store
