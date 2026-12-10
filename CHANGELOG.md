@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-10
 
 - Windows 10/11 (x86_64), experimental: Claude Code / Claude Desktop sessions
   woken through their named pipe, Codex through its daemon's AF_UNIX socket;
