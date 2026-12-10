@@ -160,7 +160,7 @@ pub fn remove(file: &Path) -> Result<(), String>
 }
 
 /// Task registered and a server process running (the task status is localized:
-/// not parsed).
+/// not parsed). The process running `install` has the same image name: not counted.
 pub fn isActive() -> bool
 {
 	if !isRegistered()
@@ -180,10 +180,17 @@ pub fn isActive() -> bool
 		.stderr(Stdio::null())
 		.output()
 		.is_ok_and(|output| {
+			let own = format!("\"{}\"", std::process::id());
 			output.status.success()
 				&& String::from_utf8_lossy(&output.stdout)
-					.to_ascii_lowercase()
-					.contains(&format!("\"{}\"", image))
+					.lines()
+					.map(|line| line.split(',').collect::<Vec<_>>())
+					// CSV row: "image","pid",…
+					.any(|fields| {
+						fields.len() > 1
+							&& fields[0].eq_ignore_ascii_case(&format!("\"{}\"", image))
+							&& fields[1] != own
+					})
 		});
 }
 
