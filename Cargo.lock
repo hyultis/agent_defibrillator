@@ -62,6 +62,7 @@ dependencies = [
  "tokio-tungstenite",
  "toml_edit",
  "uds_windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

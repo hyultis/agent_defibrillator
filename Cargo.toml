@@ -30,3 +30,4 @@ toml_edit = "0.25.21"
 
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }

@@ -137,21 +137,52 @@ impl ClaudeLiveSession
 			});
 	}
 
-	/// A process with this pid is running (`tasklist`, run without a shell). The
-	/// recorded start time is not compared yet (format under Windows to observe).
+	/// Same process still running (pid not recycled): its creation time, as a
+	/// FILETIME, compared with the recorded `procStart` (observed format).
 	#[cfg(windows)]
 	fn isAlive(&self) -> bool
 	{
-		let pid = self.pid.to_string();
-		return std::process::Command::new("tasklist")
-			.args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
-			.stdin(std::process::Stdio::null())
-			.stderr(std::process::Stdio::null())
-			.output()
-			.is_ok_and(|output| {
-				output.status.success()
-					&& String::from_utf8_lossy(&output.stdout).contains(&format!("\"{}\"", pid))
-			});
+		use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+		use windows_sys::Win32::System::Threading::{
+			GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+		};
+		let empty = FILETIME {
+			dwLowDateTime: 0,
+			dwHighDateTime: 0,
+		};
+		let (mut creation, mut exit, mut kernel, mut user) = (empty, empty, empty, empty);
+		let mut code = 0u32;
+		// SAFETY: a handle opened here, checked, read through out pointers to locals,
+		// then closed
+		let (running, timesRead) = unsafe {
+			let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, self.pid);
+			if handle.is_null()
+			{
+				return false;
+			}
+			let running =
+				GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
+			let timesRead =
+				GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+			CloseHandle(handle);
+			(running, timesRead)
+		};
+		if !running
+		{
+			return false;
+		}
+		let Some(recorded) = self.procStart.as_deref().and_then(|text| text.parse::<u64>().ok())
+		else
+		{
+			return true;
+		};
+		if !timesRead
+		{
+			return false;
+		}
+		let started = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+		// FILETIME counts 100 ns: one second of tolerance
+		return started.abs_diff(recorded) <= 10_000_000;
 	}
 
 	/// Sends `message` as a peer message; the session processes it as soon as it is idle.

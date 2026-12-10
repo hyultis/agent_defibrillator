@@ -191,11 +191,11 @@ async fn shutdown_wait()
 	)
 	else
 	{
-		let _ = tokio::signal::ctrl_c().await;
+		// no console (scheduled task): stopped by the task, never return here
+		std::future::pending::<()>().await;
 		return;
 	};
 	tokio::select! {
-		_ = tokio::signal::ctrl_c() => {}
 		_ = ctrlBreak.recv() => {}
 		_ = close.recv() => {}
 		_ = logoff.recv() => {}
@@ -206,6 +206,15 @@ async fn shutdown_wait()
 
 async fn run(args: Args, configDir: PathBuf) -> Result<(), String>
 {
+	// started by the scheduled task: no console window left open
+	#[cfg(windows)]
+	if args.background
+	{
+		// SAFETY: no argument; only detaches this process from its console
+		unsafe {
+			windows_sys::Win32::System::Console::FreeConsole();
+		}
+	}
 	let registry = Arc::new(Registry::new(&configDir)?);
 	let launcher = Arc::new(PulseLauncher::new(
 		configDir.join("pulses"),

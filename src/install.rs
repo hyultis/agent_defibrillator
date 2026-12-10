@@ -80,7 +80,11 @@ impl Layout
 		let home = crate::args::home_get().ok_or("dossier personnel introuvable (HOME)")?;
 		let configDir = std::path::absolute(configDir)
 			.map_err(|err| format!("dossier de configuration {} : {}", configDir.display(), err))?;
+		#[cfg(unix)]
 		let binDir = home.join(".local").join("bin");
+		// Windows: a folder of our own, so `defib.exe` (a copy) is ours to replace
+		#[cfg(windows)]
+		let binDir = service::programDir_get(&home);
 		return Ok(Layout {
 			binary: binDir.join(format!("{}{}", BINARY_NAME, std::env::consts::EXE_SUFFIX)),
 			link: binDir.join(format!("{}{}", LINK_NAME, std::env::consts::EXE_SUFFIX)),
@@ -182,21 +186,17 @@ pub fn uninstall(configDir: &Path) -> Result<(), String>
 		}
 	}
 
-	let linkOurs = std::fs::read_link(&layout.link)
-		.is_ok_and(|target| target == Path::new(BINARY_NAME) || target == layout.binary);
-	if linkOurs
+	// Windows: `defib.exe` is a copy, in our own folder
+	let linkOurs = cfg!(windows)
+		|| std::fs::read_link(&layout.link)
+			.is_ok_and(|target| target == Path::new(BINARY_NAME) || target == layout.binary);
+	if linkOurs && layout.link.exists()
 	{
-		let _ = std::fs::remove_file(&layout.link);
+		exe_remove(&layout.link)?;
 	}
 	if layout.binary.exists()
 	{
-		std::fs::remove_file(&layout.binary).map_err(|err| {
-			format!(
-				"suppression de {} impossible : {}",
-				layout.binary.display(),
-				err
-			)
-		})?;
+		exe_remove(&layout.binary)?;
 		println!("[ok] {} supprimé", layout.binary.display());
 	}
 	println!(
@@ -319,21 +319,11 @@ fn binary_install(layout: &Layout) -> Result<(), String>
 		std::fs::canonicalize(&current).ok() == std::fs::canonicalize(&layout.binary).ok();
 	if !sameFile
 	{
-		let staging = binDir.join(format!(".{}.new", BINARY_NAME));
-		std::fs::copy(&current, &staging)
-			.map_err(|err| format!("copie vers {} impossible : {}", staging.display(), err))?;
-		mode_set(&staging, 0o755)
-			.map_err(|err| format!("droits de {} : {}", staging.display(), err))?;
-		std::fs::rename(&staging, &layout.binary).map_err(|err| {
-			format!(
-				"installation de {} impossible : {}",
-				layout.binary.display(),
-				err
-			)
-		})?;
+		exe_replace(&current, &layout.binary)?;
 	}
 	println!("[ok] binaire : {}", layout.binary.display());
 
+	#[cfg(unix)]
 	match std::fs::symlink_metadata(&layout.link)
 	{
 		Ok(metadata) if !metadata.file_type().is_symlink() =>
@@ -729,13 +719,63 @@ fn link_create(layout: &Layout) -> Result<(), String>
 		.map_err(|err| format!("lien {} impossible : {}", layout.link.display(), err));
 }
 
-/// `defib` next to the binary: a copy (symbolic links need the developer mode).
+/// `defib` next to the binary: a copy (symbolic links need the developer mode),
+/// always replaced, even while it runs (this very `defib install`).
 #[cfg(windows)]
 fn link_create(layout: &Layout) -> Result<(), String>
 {
-	return std::fs::copy(&layout.binary, &layout.link)
-		.map(|_| ())
-		.map_err(|err| format!("copie {} impossible : {}", layout.link.display(), err));
+	return exe_replace(&layout.binary, &layout.link);
+}
+
+/// Installs a copy of `source` as `target`, through a staging file and a rename (the
+/// old one may be running). Windows refuses to overwrite a running executable but
+/// lets it be renamed: it is moved aside first, and deleted when no longer in use.
+fn exe_replace(source: &Path, target: &Path) -> Result<(), String>
+{
+	let dir = target.parent().ok_or("dossier bin invalide")?;
+	let name = target
+		.file_name()
+		.ok_or("nom de binaire invalide")?
+		.to_string_lossy();
+	let staging = dir.join(format!(".{}.new", name));
+	std::fs::copy(source, &staging)
+		.map_err(|err| format!("copie vers {} impossible : {}", staging.display(), err))?;
+	mode_set(&staging, 0o755).map_err(|err| format!("droits de {} : {}", staging.display(), err))?;
+	#[cfg(windows)]
+	if target.exists()
+	{
+		exe_moveAside(target)?;
+	}
+	return std::fs::rename(&staging, target)
+		.map_err(|err| format!("installation de {} impossible : {}", target.display(), err));
+}
+
+/// Removes an installed executable; under Windows a running one is moved aside.
+fn exe_remove(target: &Path) -> Result<(), String>
+{
+	#[cfg(windows)]
+	return exe_moveAside(target);
+	#[cfg(unix)]
+	return std::fs::remove_file(target)
+		.map_err(|err| format!("suppression de {} impossible : {}", target.display(), err));
+}
+
+/// Renames `target` to `.<name>.old` (allowed while it runs), then tries to delete it;
+/// a leftover is deleted at the next install.
+#[cfg(windows)]
+fn exe_moveAside(target: &Path) -> Result<(), String>
+{
+	let dir = target.parent().ok_or("dossier bin invalide")?;
+	let name = target
+		.file_name()
+		.ok_or("nom de binaire invalide")?
+		.to_string_lossy();
+	let old = dir.join(format!(".{}.old", name));
+	let _ = std::fs::remove_file(&old);
+	std::fs::rename(target, &old)
+		.map_err(|err| format!("remplacement de {} impossible : {}", target.display(), err))?;
+	let _ = std::fs::remove_file(&old);
+	return Ok(());
 }
 
 /// Unix rights of `path`. Windows: nothing to do, the user profile is private.

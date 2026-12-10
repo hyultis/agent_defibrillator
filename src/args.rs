@@ -37,6 +37,10 @@ pub struct Args
 	#[arg(long, value_name = "ADRESSE:PORT")]
 	pub http: Option<SocketAddr>,
 
+	/// Windows service: detaches from the console window (set by the scheduled task).
+	#[arg(long, hide = true)]
+	pub background: bool,
+
 	#[command(subcommand)]
 	pub command: Option<Command>,
 }
