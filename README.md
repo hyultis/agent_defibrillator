@@ -10,13 +10,13 @@ configuration, never content from the caller.
 
 | application | OS | supported? | how a session is woken |
 |---|---|---|---|
-| Claude Code / Claude Desktop | Linux, macOS ¹ | ⚠️ workaround | open session: message on its local socket, like one from another Claude session. Relies on an internal, undocumented protocol that an update may break |
-| Codex | Linux, macOS ¹ | ✅ yes | new turn on the thread through the `codex app-server` daemon |
-| ChatGPT Desktop | Linux, macOS | ❌ no, waiting for [openai/codex#54683](https://github.com/openai/codex/issues/54683) | it keeps its Codex threads to itself, so the daemon refuses to write to them |
+| Claude Code / Claude Desktop | Linux, macOS ¹, Windows ¹ | ⚠️ workaround | open session: message on its local socket (named pipe on Windows), like one from another Claude session. Relies on an internal, undocumented protocol that an update may break |
+| Codex | Linux, macOS ¹, Windows ¹ | ✅ yes | new turn on the thread through the `codex app-server` daemon |
+| ChatGPT Desktop | all | ❌ no, waiting for [openai/codex#54683](https://github.com/openai/codex/issues/54683) | it keeps its Codex threads to itself, so the daemon refuses to write to them |
 
-¹ macOS (Apple Silicon) is experimental: tested in a macOS VM (install, waking
-between Codex and Claude Desktop), not yet on a real Apple Silicon Mac. Windows
-is not supported yet.
+¹ Experimental. macOS (Apple Silicon): tested in a macOS VM (install, waking
+between Codex and Claude Desktop), not yet on a real Apple Silicon Mac.
+Windows 10/11 (x86_64): tested in a Windows VM with Claude Desktop and Codex.
 
 A closed session falls back to a resume command (`claude --resume …`,
 `codex exec resume …`) when one is configured.
@@ -24,7 +24,7 @@ A closed session falls back to a resume command (`claude --resume …`,
 ## Installation
 
 From a [release](https://github.com/hyultis/agent_defibrillator/releases)
-(Linux x86_64 or macOS Apple Silicon binary), for example on Linux:
+(Linux x86_64, macOS Apple Silicon or Windows x86_64 binary), for example on Linux:
 
 ```bash
 tar xzf agent_defibrillator-*-x86_64-linux.tar.gz
@@ -34,15 +34,22 @@ tar xzf agent_defibrillator-*-x86_64-linux.tar.gz
 The macOS binary is not signed: after extracting it, allow it once with
 `xattr -d com.apple.quarantine agent_defibrillator-*-aarch64-macos/agent_defibrillator`.
 
-Or from the sources (Rust 1.97 or later):
+On Windows, extract the zip and run, in PowerShell,
+`.\agent_defibrillator-<version>-x86_64-windows\agent_defibrillator.exe install`.
+The binary is not signed: SmartScreen or your antivirus may warn about it
+(it is a program that opens a local port).
+
+Or from the sources (Rust 1.97 or later; on Windows, `cargo run -- install`):
 
 ```bash
 ./install.sh
 ```
 
 Either way, this installs the `agent_defibrillator` binary and the `defib` command in
-`~/.local/bin`. It starts a local user service (systemd on Linux, launchd on
-macOS) on `http://127.0.0.1:8766/mcp`, protected by a token. It also declares the server
+`~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\agent_defibrillator`, added to
+your user PATH). It starts a local user service (systemd on Linux, launchd on
+macOS, a scheduled task at logon on Windows, no administrator rights needed) on
+`http://127.0.0.1:8766/mcp`, protected by a token. It also declares the server
 in Claude Code / Claude Desktop and Codex, backing up each file it changes.
 
 Restart your agents afterwards, then check with `defib doctor`. Uninstall with
@@ -54,7 +61,7 @@ Each session is known by a public **key** (e.g. `projet1-agent`). An agent
 registers itself once per session. The server then recognizes it, so the
 agent has nothing to remember, even after compacting its context: Codex names
 the calling thread in each request, and a Claude Code session is found from
-its process (Linux and macOS).
+its process.
 When it cannot, the agent proves itself with the private **secret** returned
 at registration. Add this to the agent instructions of each project
 (`AGENTS.md`, `CLAUDE.md`…):
@@ -106,8 +113,9 @@ defib --help                           # every command and option
 `defibrillator.json` holds the applications (resume command), the declared
 sessions, the wake message and the wake-back rule. It contains only what is
 meant to be changed. `defib config` shows it. It lives in
-`~/.config/agent_defibrillator/` on Linux and in
-`~/Library/Application Support/agent_defibrillator/` on macOS.
+`~/.config/agent_defibrillator/` on Linux, in
+`~/Library/Application Support/agent_defibrillator/` on macOS and in
+`%APPDATA%\agent_defibrillator\` on Windows.
 
 ## Security
 

@@ -158,6 +158,7 @@ async fn serve_http(
 }
 
 /// Ctrl-C, or SIGTERM sent by systemd or launchd when the service stops.
+#[cfg(unix)]
 async fn shutdown_wait()
 {
 	let mut terminate =
@@ -177,8 +178,43 @@ async fn shutdown_wait()
 	HTrace!((Level::NOTICE) "arrêt du serveur HTTP demandé");
 }
 
+/// Ctrl-C, or the console being closed (Ctrl-Break, closing, logoff, shutdown).
+#[cfg(windows)]
+async fn shutdown_wait()
+{
+	use tokio::signal::windows;
+	let (Ok(mut ctrlBreak), Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) = (
+		windows::ctrl_break(),
+		windows::ctrl_close(),
+		windows::ctrl_logoff(),
+		windows::ctrl_shutdown(),
+	)
+	else
+	{
+		// no console (scheduled task): stopped by the task, never return here
+		std::future::pending::<()>().await;
+		return;
+	};
+	tokio::select! {
+		_ = ctrlBreak.recv() => {}
+		_ = close.recv() => {}
+		_ = logoff.recv() => {}
+		_ = shutdown.recv() => {}
+	}
+	HTrace!((Level::NOTICE) "arrêt du serveur HTTP demandé");
+}
+
 async fn run(args: Args, configDir: PathBuf) -> Result<(), String>
 {
+	// started by the scheduled task: no console window left open
+	#[cfg(windows)]
+	if args.background
+	{
+		// SAFETY: no argument; only detaches this process from its console
+		unsafe {
+			windows_sys::Win32::System::Console::FreeConsole();
+		}
+	}
 	let registry = Arc::new(Registry::new(&configDir)?);
 	let launcher = Arc::new(PulseLauncher::new(
 		configDir.join("pulses"),

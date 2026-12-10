@@ -128,22 +128,28 @@ pub fn executable_find(command: &str) -> Option<PathBuf>
 	{
 		return Path::new(command).is_file().then(|| PathBuf::from(command));
 	}
+	// Windows: the native executable first (`claude.exe`), then the name as given
+	// (a `.cmd` script found this way is refused when launched)
+	#[cfg(windows)]
+	let names = [format!("{}.exe", command), command.to_string()];
+	#[cfg(not(windows))]
+	let names = [command.to_string()];
 	if let Some(path) = std::env::var_os("PATH")
 		&& let Some(found) = std::env::split_paths(&path)
-			.map(|dir| dir.join(command))
+			.flat_map(|dir| names.iter().map(move |name| dir.join(name)))
 			.find(|file| file.is_file())
 	{
 		return Some(found);
 	}
 	if command == "claude"
 	{
-		return claudeDesktop_find(Path::new(&std::env::var_os("HOME")?));
+		return claudeDesktop_find(&crate::args::home_get()?);
 	}
 	return None;
 }
 
 /// `claude` CLI bundled with Claude Desktop, most recent first:
-/// `claude-code/<version>/<build>/claude`, or on macOS
+/// `claude-code/<version>/<build>/claude` (`claude.exe` under Windows), or on macOS
 /// `claude-code/<version>/<build>/claude.app/Contents/MacOS/claude`.
 pub fn claudeDesktop_find(home: &Path) -> Option<PathBuf>
 {
@@ -152,9 +158,31 @@ pub fn claudeDesktop_find(home: &Path) -> Option<PathBuf>
 		.join("Library")
 		.join("Application Support")
 		.join("Claude");
-	#[cfg(not(target_os = "macos"))]
+	#[cfg(target_os = "linux")]
 	let desktopDir = home.join(".config").join("Claude");
+	#[cfg(not(windows))]
 	return claudeBundled_find(&desktopDir.join("claude-code"));
+	// Windows (observed in a VM): `%LOCALAPPDATA%\Claude-Data\claude_<id>\claude-code`,
+	// one folder per installed package; the most recent build of all
+	#[cfg(windows)]
+	{
+		let local = std::env::var_os("LOCALAPPDATA")
+			.filter(|value| !value.is_empty())
+			.map(PathBuf::from)
+			.unwrap_or_else(|| home.join("AppData").join("Local"));
+		let mut found: Vec<PathBuf> = std::fs::read_dir(local.join("Claude-Data"))
+			.into_iter()
+			.flatten()
+			.flatten()
+			.filter_map(|package| claudeBundled_find(&package.path().join("claude-code")))
+			.collect();
+		found.sort_by_key(|file| {
+			std::fs::metadata(file)
+				.and_then(|meta| meta.modified())
+				.ok()
+		});
+		return found.pop();
+	}
 }
 
 fn claudeBundled_find(bundled: &Path) -> Option<PathBuf>
@@ -173,6 +201,7 @@ fn claudeBundled_find(bundled: &Path) -> Option<PathBuf>
 			let build = build.path();
 			[
 				build.join("claude"),
+				build.join("claude.exe"),
 				build
 					.join("claude.app")
 					.join("Contents")

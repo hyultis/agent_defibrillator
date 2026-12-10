@@ -14,6 +14,12 @@ use crate::channel::claude_peer::ClaudeLiveSession;
 use crate::channel::codex_app_server::CodexAppServer;
 use crate::session::Session;
 
+/// Windows process creation flags (`CreateProcessW`).
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
 /// Previous default wake messages, replaced by the current default when still in use.
 pub const WAKE_MESSAGE_OLD: &[&str] = &[
 	"[agent_defibrillator] Automatic wake-up requested by session \"{from}\". Carry out what your existing instructions plan for such a wake-up. Answer through the usual channel; do not wake \"{from}\" back unless explicitly asked.",
@@ -146,11 +152,30 @@ impl PulseRequest<'_>
 		// `claude` of Claude Desktop is not in PATH: resolved here rather than by the OS
 		let program = crate::application::executable_find(&self.application.command)
 			.unwrap_or_else(|| PathBuf::from(&self.application.command));
+		// Windows runs a .cmd / .bat script through cmd.exe, which would parse the
+		// wake message: a native executable only
+		let isScript = program
+			.extension()
+			.and_then(|extension| extension.to_str())
+			.is_some_and(|extension| {
+				extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+			});
+		if isScript
+		{
+			return Err(format!(
+				"« {} » est un script {} : il passerait par cmd.exe, refusé ; installer la version native (.exe)",
+				self.application.command,
+				program.display()
+			));
+		}
 		let mut command = Command::new(program);
 		command
 			.args(args)
 			.current_dir(&self.session.cwd)
 			.stdin(Stdio::null());
+		// no console window for the woken agent
+		#[cfg(windows)]
+		command.creation_flags(CREATE_NO_WINDOW);
 		return Ok(command);
 	}
 
@@ -402,6 +427,8 @@ impl PulseLauncher
 		command.stdout(log).stderr(logErr).kill_on_drop(false);
 		#[cfg(unix)]
 		command.process_group(0);
+		#[cfg(windows)]
+		command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
 
 		let mut child = command.spawn().map_err(|err| {
 			format!(
@@ -676,5 +703,92 @@ mod wakeBackTests
 		// the rule now comes from `wakeBack`: the default message must not repeat it
 		assert!(!PulseSettings::default().wakeMessage.contains("back"));
 		assert!(!WAKE_MESSAGE_OLD.contains(&PulseSettings::default().wakeMessage.as_str()));
+	}
+}
+
+#[cfg(test)]
+mod commandTests
+{
+	use super::*;
+	use crate::channel::Channel;
+
+	fn launcher_get(name: &str) -> (PulseLauncher, PathBuf)
+	{
+		let dir = std::env::temp_dir().join(format!("defib-cmd-{}-{}", name, std::process::id()));
+		let launcher = PulseLauncher::new(dir.join("pulses"), PulseSettings::default()).expect("launcher");
+		return (launcher, dir);
+	}
+
+	fn application_get(command: &str, args: &[&str]) -> Application
+	{
+		return Application {
+			channel: Channel::Command,
+			command: command.to_string(),
+			args: args.iter().map(|arg| arg.to_string()).collect(),
+		};
+	}
+
+	/// The message reaches the command as one argument, never through a shell.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn command_gets_message_without_shell()
+	{
+		let (launcher, dir) = launcher_get("literal");
+		let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+		let session = Session::new("fake", "id-a", &cwd, "");
+		let application = application_get("printf", &["%s", "{message}"]);
+		let request = PulseRequest {
+			key: "alice",
+			session: &session,
+			application: &application,
+			from: "bob",
+		};
+		let out = launcher
+			.command_wait(&request, "$(echo injecté) ; `id` | x", Duration::from_secs(10))
+			.await
+			.expect("printf");
+		assert_eq!(out.trim_end(), "$(echo injecté) ; `id` | x");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A native command runs (and its failure is reported) on every OS.
+	#[tokio::test]
+	async fn command_runs_and_reports_failure()
+	{
+		#[cfg(unix)]
+		let (ok, failing) = (application_get("true", &[]), application_get("false", &[]));
+		#[cfg(windows)]
+		let (ok, failing) = (
+			application_get("whoami", &[]),
+			application_get("where", &["/Q", "defib_introuvable_zz"]),
+		);
+		let (launcher, dir) = launcher_get("status");
+		let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+		let session = Session::new("fake", "id-a", &cwd, "");
+		let request = |application| PulseRequest {
+			key: "alice",
+			session: &session,
+			application,
+			from: "bob",
+		};
+		assert!(launcher.command_wait(&request(&ok), "salut", Duration::from_secs(10)).await.is_ok());
+		assert!(launcher.command_wait(&request(&failing), "salut", Duration::from_secs(10)).await.is_err());
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn script_commands_are_refused()
+	{
+		let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+		let session = Session::new("fake", "id-a", &cwd, "");
+		let application = application_get("C:\\outils\\claude.cmd", &["{message}"]);
+		let request = PulseRequest {
+			key: "alice",
+			session: &session,
+			application: &application,
+			from: "bob",
+		};
+		assert!(request.command_build("salut").is_err());
 	}
 }

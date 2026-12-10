@@ -5,7 +5,6 @@
 //! entries Claude Desktop also loads, and Codex). `uninstall` undoes it all but the
 //! configuration folder.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +18,10 @@ mod systemd;
 use launchd as service;
 #[cfg(target_os = "linux")]
 use systemd as service;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as service;
 
 const MCP_NAME: &str = "agent_defibrillator";
 const BINARY_NAME: &str = "agent_defibrillator";
@@ -36,7 +39,7 @@ pub fn httpToken_ensure(configDir: &Path) -> Result<String, String>
 		if token.len() >= 32
 		{
 			// an existing token stays restricted to the user
-			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+			mode_set(&path, 0o600)
 				.map_err(|err| format!("droits de {} : {}", path.display(), err))?;
 			return Ok(token);
 		}
@@ -74,13 +77,17 @@ impl Layout
 {
 	fn get(configDir: &Path) -> Result<Layout, String>
 	{
-		let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME n'est pas défini")?);
+		let home = crate::args::home_get().ok_or("dossier personnel introuvable (HOME)")?;
 		let configDir = std::path::absolute(configDir)
 			.map_err(|err| format!("dossier de configuration {} : {}", configDir.display(), err))?;
+		#[cfg(unix)]
 		let binDir = home.join(".local").join("bin");
+		// Windows: a folder of our own, so `defib.exe` (a copy) is ours to replace
+		#[cfg(windows)]
+		let binDir = service::programDir_get(&home);
 		return Ok(Layout {
-			binary: binDir.join(BINARY_NAME),
-			link: binDir.join(LINK_NAME),
+			binary: binDir.join(format!("{}{}", BINARY_NAME, std::env::consts::EXE_SUFFIX)),
+			link: binDir.join(format!("{}{}", LINK_NAME, std::env::consts::EXE_SUFFIX)),
 			serviceFile: service::file_get(&home),
 			configDir,
 			home,
@@ -179,22 +186,24 @@ pub fn uninstall(configDir: &Path) -> Result<(), String>
 		}
 	}
 
-	let linkOurs = std::fs::read_link(&layout.link)
-		.is_ok_and(|target| target == Path::new(BINARY_NAME) || target == layout.binary);
-	if linkOurs
+	// Windows: `defib.exe` is a copy, in our own folder
+	let linkOurs = cfg!(windows)
+		|| std::fs::read_link(&layout.link)
+			.is_ok_and(|target| target == Path::new(BINARY_NAME) || target == layout.binary);
+	if linkOurs && layout.link.exists()
 	{
-		let _ = std::fs::remove_file(&layout.link);
+		exe_remove(&layout.link)?;
 	}
 	if layout.binary.exists()
 	{
-		std::fs::remove_file(&layout.binary).map_err(|err| {
-			format!(
-				"suppression de {} impossible : {}",
-				layout.binary.display(),
-				err
-			)
-		})?;
+		exe_remove(&layout.binary)?;
 		println!("[ok] {} supprimé", layout.binary.display());
+	}
+	#[cfg(windows)]
+	if let Some(binDir) = layout.binary.parent()
+		&& let Ok(true) = service::userPath_remove(binDir)
+	{
+		println!("[ok] {} retiré du PATH utilisateur", binDir.display());
 	}
 	println!(
 		"\nDésinstallé. Configuration et jeton conservés dans {} (à supprimer à la main si besoin).",
@@ -316,21 +325,11 @@ fn binary_install(layout: &Layout) -> Result<(), String>
 		std::fs::canonicalize(&current).ok() == std::fs::canonicalize(&layout.binary).ok();
 	if !sameFile
 	{
-		let staging = binDir.join(format!(".{}.new", BINARY_NAME));
-		std::fs::copy(&current, &staging)
-			.map_err(|err| format!("copie vers {} impossible : {}", staging.display(), err))?;
-		std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
-			.map_err(|err| format!("droits de {} : {}", staging.display(), err))?;
-		std::fs::rename(&staging, &layout.binary).map_err(|err| {
-			format!(
-				"installation de {} impossible : {}",
-				layout.binary.display(),
-				err
-			)
-		})?;
+		exe_replace(&current, &layout.binary)?;
 	}
 	println!("[ok] binaire : {}", layout.binary.display());
 
+	#[cfg(unix)]
 	match std::fs::symlink_metadata(&layout.link)
 	{
 		Ok(metadata) if !metadata.file_type().is_symlink() =>
@@ -349,10 +348,22 @@ fn binary_install(layout: &Layout) -> Result<(), String>
 		Err(_) =>
 		{}
 	}
-	std::os::unix::fs::symlink(BINARY_NAME, &layout.link)
-		.map_err(|err| format!("lien {} impossible : {}", layout.link.display(), err))?;
+	link_create(layout)?;
+	// Windows: our folder is never in PATH, added to the user's own
+	#[cfg(windows)]
+	{
+		let note = match service::userPath_add(binDir)
+		{
+			Ok(true) => " (dossier ajouté au PATH utilisateur : ouvrir un nouveau terminal)",
+			Ok(false) => "",
+			Err(_) => " (PATH utilisateur non modifié : ajouter ce dossier pour taper `defib`)",
+		};
+		println!("[ok] commande : {}{}", layout.link.display(), note);
+	}
+	#[cfg(unix)]
 	let inPath = std::env::var_os("PATH")
 		.is_some_and(|path| std::env::split_paths(&path).any(|dir| dir == binDir));
+	#[cfg(unix)]
 	println!(
 		"[ok] commande : {}{}",
 		layout.link.display(),
@@ -634,7 +645,7 @@ fn configFile_replace(path: &Path, content: &str, secret: bool) -> Result<(), St
 	{
 		if secret
 		{
-			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+			mode_set(&path, 0o600)
 				.map_err(|err| format!("droits de {} : {}", path.display(), err))?;
 		}
 		return Ok(());
@@ -643,7 +654,7 @@ fn configFile_replace(path: &Path, content: &str, secret: bool) -> Result<(), St
 	let mode = match std::fs::metadata(&path)
 	{
 		Ok(_) if secret => 0o600,
-		Ok(meta) => meta.permissions().mode() & 0o777,
+		Ok(meta) => mode_get(&meta),
 		Err(_) => 0o600,
 	};
 	if previous.is_some()
@@ -655,7 +666,6 @@ fn configFile_replace(path: &Path, content: &str, secret: bool) -> Result<(), St
 			.unwrap_or_default();
 		// created 0600 from the start (it may hold an older token), never overwritten
 		use std::io::Write;
-		use std::os::unix::fs::OpenOptionsExt;
 		let mut attempt = 1;
 		loop
 		{
@@ -664,10 +674,9 @@ fn configFile_replace(path: &Path, content: &str, secret: bool) -> Result<(), St
 				1 => PathBuf::from(format!("{}.bak-defib-{}", path.display(), stamp)),
 				n => PathBuf::from(format!("{}.bak-defib-{}-{}", path.display(), stamp, n)),
 			};
-			let created = std::fs::OpenOptions::new()
+			let created = options_get(0o600)
 				.write(true)
 				.create_new(true)
-				.mode(0o600)
 				.open(&backup);
 			match created
 			{
@@ -706,19 +715,129 @@ fn file_write(path: &Path, content: &str, mode: u32) -> Result<(), String>
 	let staging = path.with_file_name(format!(".{}.defib-tmp", name.to_string_lossy()));
 	{
 		use std::io::Write;
-		use std::os::unix::fs::OpenOptionsExt;
-		let mut file = std::fs::OpenOptions::new()
+		let mut file = options_get(mode)
 			.write(true)
 			.create(true)
 			.truncate(true)
-			.mode(mode)
 			.open(&staging)
 			.map_err(|err| format!("écriture de {} impossible : {}", staging.display(), err))?;
-		file.set_permissions(std::fs::Permissions::from_mode(mode))
+		mode_set(&staging, mode)
 			.and_then(|_| file.write_all(content.as_bytes()))
 			.and_then(|_| file.sync_all())
 			.map_err(|err| format!("écriture de {} impossible : {}", staging.display(), err))?;
 	}
 	return std::fs::rename(&staging, path)
 		.map_err(|err| format!("remplacement de {} impossible : {}", path.display(), err));
+}
+
+/// `defib` next to the binary: a relative symbolic link.
+#[cfg(unix)]
+fn link_create(layout: &Layout) -> Result<(), String>
+{
+	return std::os::unix::fs::symlink(BINARY_NAME, &layout.link)
+		.map_err(|err| format!("lien {} impossible : {}", layout.link.display(), err));
+}
+
+/// `defib` next to the binary: a copy (symbolic links need the developer mode),
+/// always replaced, even while it runs (this very `defib install`).
+#[cfg(windows)]
+fn link_create(layout: &Layout) -> Result<(), String>
+{
+	return exe_replace(&layout.binary, &layout.link);
+}
+
+/// Installs a copy of `source` as `target`, through a staging file and a rename (the
+/// old one may be running). Windows refuses to overwrite a running executable but
+/// lets it be renamed: it is moved aside first, and deleted when no longer in use.
+fn exe_replace(source: &Path, target: &Path) -> Result<(), String>
+{
+	let dir = target.parent().ok_or("dossier bin invalide")?;
+	let name = target
+		.file_name()
+		.ok_or("nom de binaire invalide")?
+		.to_string_lossy();
+	let staging = dir.join(format!(".{}.new", name));
+	std::fs::copy(source, &staging)
+		.map_err(|err| format!("copie vers {} impossible : {}", staging.display(), err))?;
+	mode_set(&staging, 0o755).map_err(|err| format!("droits de {} : {}", staging.display(), err))?;
+	#[cfg(windows)]
+	if target.exists()
+	{
+		exe_moveAside(target)?;
+	}
+	return std::fs::rename(&staging, target)
+		.map_err(|err| format!("installation de {} impossible : {}", target.display(), err));
+}
+
+/// Removes an installed executable; under Windows a running one is moved aside.
+fn exe_remove(target: &Path) -> Result<(), String>
+{
+	#[cfg(windows)]
+	return exe_moveAside(target);
+	#[cfg(unix)]
+	return std::fs::remove_file(target)
+		.map_err(|err| format!("suppression de {} impossible : {}", target.display(), err));
+}
+
+/// Renames `target` to `.<name>.old` (allowed while it runs), then tries to delete it;
+/// a leftover is deleted at the next install.
+#[cfg(windows)]
+fn exe_moveAside(target: &Path) -> Result<(), String>
+{
+	let dir = target.parent().ok_or("dossier bin invalide")?;
+	let name = target
+		.file_name()
+		.ok_or("nom de binaire invalide")?
+		.to_string_lossy();
+	let old = dir.join(format!(".{}.old", name));
+	let _ = std::fs::remove_file(&old);
+	std::fs::rename(target, &old)
+		.map_err(|err| format!("remplacement de {} impossible : {}", target.display(), err))?;
+	let _ = std::fs::remove_file(&old);
+	return Ok(());
+}
+
+/// Unix rights of `path`. Windows: nothing to do, the user profile is private.
+pub fn mode_set(path: &Path, mode: u32) -> std::io::Result<()>
+{
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		return std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+	}
+	#[cfg(windows)]
+	{
+		let _ = (path, mode);
+		return Ok(());
+	}
+}
+
+/// Unix rights of a file (Windows: reported as private to the user).
+fn mode_get(meta: &std::fs::Metadata) -> u32
+{
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		return meta.permissions().mode() & 0o777;
+	}
+	#[cfg(windows)]
+	{
+		let _ = meta;
+		return 0o600;
+	}
+}
+
+/// Open options creating files with `mode` (unix).
+fn options_get(mode: u32) -> std::fs::OpenOptions
+{
+	#[cfg_attr(windows, allow(unused_mut))]
+	let mut options = std::fs::OpenOptions::new();
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::OpenOptionsExt;
+		options.mode(mode);
+	}
+	#[cfg(windows)]
+	let _ = mode;
+	return options;
 }

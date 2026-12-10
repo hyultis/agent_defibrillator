@@ -28,7 +28,8 @@ Avec une commande : configuration et tests sans client MCP.";
 pub struct Args
 {
 	/// Dossier de configuration (défaut : $XDG_CONFIG_HOME/agent_defibrillator ou
-	/// ~/.config/agent_defibrillator ; macOS : ~/Library/Application Support/agent_defibrillator)
+	/// ~/.config/agent_defibrillator ; macOS : ~/Library/Application Support/agent_defibrillator ;
+	/// Windows : %APPDATA%\agent_defibrillator)
 	#[arg(long, global = true, value_name = "DOSSIER")]
 	pub configDir: Option<PathBuf>,
 
@@ -36,6 +37,10 @@ pub struct Args
 	/// de stdio ; jeton Bearer exigé, lu dans <dossier de configuration>/http-token
 	#[arg(long, value_name = "ADRESSE:PORT")]
 	pub http: Option<SocketAddr>,
+
+	/// Windows service: detaches from the console window (set by the scheduled task).
+	#[arg(long, hide = true)]
+	pub background: bool,
 
 	#[command(subcommand)]
 	pub command: Option<Command>,
@@ -101,9 +106,10 @@ pub enum Command
 	/// Fichier de configuration et son contenu
 	Config,
 
-	/// Installe pour l'utilisateur : binaire et lien `defib` dans ~/.local/bin, service
-	/// HTTP local avec jeton (systemd sous Linux, launchd sous macOS), déclaration dans
-	/// Claude Code / Claude Desktop et Codex
+	/// Installe pour l'utilisateur : binaire et commande `defib` (~/.local/bin ; Windows :
+	/// %LOCALAPPDATA%\Programs\agent_defibrillator, ajouté au PATH), service HTTP local
+	/// avec jeton (systemd sous Linux, launchd sous macOS, tâche planifiée sous
+	/// Windows), déclaration dans Claude Code / Claude Desktop et Codex
 	Install
 	{
 		/// Port local du service HTTP
@@ -252,24 +258,45 @@ impl Args
 		// macOS: the usual place of application data, whatever XDG_CONFIG_HOME says
 		#[cfg(target_os = "macos")]
 		{
-			let home = std::env::var_os("HOME").ok_or("HOME n'est pas défini : utiliser --config-dir")?;
-			return Ok(PathBuf::from(home)
+			let home = home_get().ok_or("HOME n'est pas défini : utiliser --config-dir")?;
+			return Ok(home
 				.join("Library")
 				.join("Application Support")
 				.join("agent_defibrillator"));
 		}
-		#[cfg(not(target_os = "macos"))]
+		// Windows: %APPDATA% (roaming application data)
+		#[cfg(windows)]
+		{
+			let appData = std::env::var_os("APPDATA")
+				.filter(|value| !value.is_empty())
+				.ok_or("APPDATA n'est pas défini : utiliser --config-dir")?;
+			return Ok(PathBuf::from(appData).join("agent_defibrillator"));
+		}
+		#[cfg(not(any(target_os = "macos", windows)))]
 		{
 			if let Some(xdg) =
 				std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
 			{
 				return Ok(PathBuf::from(xdg).join("agent_defibrillator"));
 			}
-			let home = std::env::var_os("HOME")
+			let home = home_get()
 				.ok_or("ni XDG_CONFIG_HOME ni HOME ne sont définis : utiliser --config-dir")?;
-			return Ok(PathBuf::from(home)
-				.join(".config")
-				.join("agent_defibrillator"));
+			return Ok(home.join(".config").join("agent_defibrillator"));
 		}
 	}
+}
+
+/// The user's home folder: `$HOME`, or under Windows `%USERPROFILE%`.
+pub fn home_get() -> Option<PathBuf>
+{
+	if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty())
+	{
+		return Some(PathBuf::from(home));
+	}
+	#[cfg(windows)]
+	if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty())
+	{
+		return Some(PathBuf::from(profile));
+	}
+	return None;
 }

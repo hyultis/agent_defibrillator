@@ -62,16 +62,13 @@ impl Registry
 			.map_err(|err| format!("impossible de créer {} : {}", configDir.display(), err))?;
 		// the configuration defines commands run by the server, and the folder holds
 		// the HTTP token, traces and pulse logs: user only
+		crate::install::mode_set(configDir, 0o700)
+			.map_err(|err| format!("droits de {} : {}", configDir.display(), err))?;
+		let file = configDir.join(format!("{}.json", CONFIG_NAME));
+		if file.exists()
 		{
-			use std::os::unix::fs::PermissionsExt;
-			std::fs::set_permissions(configDir, std::fs::Permissions::from_mode(0o700))
-				.map_err(|err| format!("droits de {} : {}", configDir.display(), err))?;
-			let file = configDir.join(format!("{}.json", CONFIG_NAME));
-			if file.exists()
-			{
-				std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
-					.map_err(|err| format!("droits de {} : {}", file.display(), err))?;
-			}
+			crate::install::mode_set(&file, 0o600)
+				.map_err(|err| format!("droits de {} : {}", file.display(), err))?;
 		}
 		let manager = HConfigManager::singleton();
 		manager.confPath_set(configDir.to_string_lossy().into_owned());
@@ -772,18 +769,35 @@ impl Registry
 fn path_normalize(path: &str) -> String
 {
 	return std::fs::canonicalize(path)
-		.map(|path| path.to_string_lossy().into_owned())
+		.map(|path| verbatim_strip(&path.to_string_lossy()))
 		.unwrap_or_else(|_| {
-			let trimmed = path.trim_end_matches('/');
-			if trimmed.is_empty()
+			let trimmed = path.trim_end_matches(std::path::is_separator);
+			if trimmed.is_empty() || trimmed.ends_with(':')
 			{
-				"/".to_string()
+				// `/`, or a Windows drive root (`C:\`)
+				path.chars().take(trimmed.len() + 1).collect()
 			}
 			else
 			{
 				trimmed.to_string()
 			}
 		});
+}
+
+/// Windows `canonicalize` gives verbatim paths (`\\?\C:\…`, `\\?\UNC\…`): back to
+/// the usual form, the one agents report.
+fn verbatim_strip(path: &str) -> String
+{
+	if let Some(rest) = path.strip_prefix(r"\\?\UNC\")
+	{
+		return format!(r"\\{}", rest);
+	}
+	if let Some(rest) = path.strip_prefix(r"\\?\")
+		&& rest.as_bytes().get(1) == Some(&b':')
+	{
+		return rest.to_string();
+	}
+	return path.to_string();
 }
 
 fn json_from<T: Serialize>(value: &T) -> Result<JsonValue, String>
@@ -800,18 +814,32 @@ mod tests
 {
 	use super::*;
 
+	#[test]
+	fn verbatim_paths_are_stripped()
+	{
+		assert_eq!(verbatim_strip(r"\\?\C:\Users\a"), r"C:\Users\a");
+		assert_eq!(verbatim_strip(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
+		assert_eq!(verbatim_strip(r"\\?\Volume{1}\x"), r"\\?\Volume{1}\x");
+		assert_eq!(verbatim_strip("/home/a"), "/home/a");
+	}
+
+	#[cfg(unix)]
 	fn session(sessionId: &str) -> Session
 	{
 		return Session::new("codex", sessionId, "/tmp", "");
 	}
 
 	// one test: the Hconfig manager is a process wide singleton
+	// unix paths (`/tmp`…): Windows paths and their normalization come with the
+	// installer (jalon 3 of the `windows` plan)
+	#[cfg(unix)]
 	#[test]
 	fn registry_rules()
 	{
 		let dir = std::env::temp_dir().join(format!("defib-test-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
 		let registry = Registry::new(&dir).expect("registry");
+		#[cfg(unix)]
 		{
 			use std::os::unix::fs::PermissionsExt;
 			let mode = std::fs::metadata(&dir).expect("dir").permissions().mode();

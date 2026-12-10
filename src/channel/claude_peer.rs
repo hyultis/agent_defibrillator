@@ -12,8 +12,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
 
 const PEER_PROTOCOL: u64 = 1;
 /// Largest session record or key file read (they are a few hundred bytes).
@@ -126,7 +124,7 @@ impl ClaudeLiveSession
 	/// A process with this pid is running (`ps`, no `/proc`). The recorded start time is
 	/// not compared yet: its format outside Linux is still to be observed. A recycled
 	/// pid is caught later anyway: its socket no longer accepts connections.
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(target_os = "macos")]
 	fn isAlive(&self) -> bool
 	{
 		return std::process::Command::new("ps")
@@ -137,6 +135,54 @@ impl ClaudeLiveSession
 			.is_ok_and(|output| {
 				output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
 			});
+	}
+
+	/// Same process still running (pid not recycled): its creation time, as a
+	/// FILETIME, compared with the recorded `procStart` (observed format).
+	#[cfg(windows)]
+	fn isAlive(&self) -> bool
+	{
+		use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+		use windows_sys::Win32::System::Threading::{
+			GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+		};
+		let empty = FILETIME {
+			dwLowDateTime: 0,
+			dwHighDateTime: 0,
+		};
+		let (mut creation, mut exit, mut kernel, mut user) = (empty, empty, empty, empty);
+		let mut code = 0u32;
+		// SAFETY: a handle opened here, checked, read through out pointers to locals,
+		// then closed
+		let (running, timesRead) = unsafe {
+			let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, self.pid);
+			if handle.is_null()
+			{
+				return false;
+			}
+			let running =
+				GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
+			let timesRead =
+				GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+			CloseHandle(handle);
+			(running, timesRead)
+		};
+		if !running
+		{
+			return false;
+		}
+		let Some(recorded) = self.procStart.as_deref().and_then(|text| text.parse::<u64>().ok())
+		else
+		{
+			return true;
+		};
+		if !timesRead
+		{
+			return false;
+		}
+		let started = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+		// FILETIME counts 100 ns: one second of tolerance
+		return started.abs_diff(recorded) <= 10_000_000;
 	}
 
 	/// Sends `message` as a peer message; the session processes it as soon as it is idle.
@@ -170,13 +216,7 @@ impl ClaudeLiveSession
 		payload.push_str(&line.to_string());
 		payload.push('\n');
 
-		let send = async {
-			let mut stream = UnixStream::connect(socketPath).await?;
-			stream.write_all(payload.as_bytes()).await?;
-			stream.shutdown().await?;
-			return Ok::<(), std::io::Error>(());
-		};
-		return match tokio::time::timeout(SEND_TIMEOUT, send).await
+		return match tokio::time::timeout(SEND_TIMEOUT, socket_send(socketPath, payload.as_bytes())).await
 		{
 			Ok(Ok(())) => Ok(()),
 			Ok(Err(err)) => Err(format!("envoi sur {} impossible : {}", socketPath, err)),
@@ -269,6 +309,52 @@ impl ClaudeLiveSession
 	}
 }
 
+/// Writes `payload` to the session's messaging socket, then closes it.
+#[cfg(unix)]
+async fn socket_send(path: &str, payload: &[u8]) -> std::io::Result<()>
+{
+	use tokio::io::AsyncWriteExt;
+	let mut stream = tokio::net::UnixStream::connect(path).await?;
+	stream.write_all(payload).await?;
+	stream.shutdown().await?;
+	return Ok(());
+}
+
+/// Writes `payload` to the session's messaging pipe (`\\.\pipe\LOCAL\cc-msg-…`,
+/// observed in a Windows VM), then closes it. A busy pipe is retried briefly.
+#[cfg(windows)]
+async fn socket_send(path: &str, payload: &[u8]) -> std::io::Result<()>
+{
+	use tokio::io::AsyncWriteExt;
+	use tokio::net::windows::named_pipe::ClientOptions;
+	// only a named pipe: the path comes from a file, never open anything else
+	if !path.starts_with(r"\\.\pipe\")
+	{
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::InvalidInput,
+			"chemin de messagerie qui n'est pas un pipe nommé",
+		));
+	}
+	const ERROR_PIPE_BUSY: i32 = 231;
+	let mut attempt = 0;
+	let mut pipe = loop
+	{
+		match ClientOptions::new().read(false).open(path)
+		{
+			Ok(pipe) => break pipe,
+			Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 20 =>
+			{
+				attempt += 1;
+				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+			}
+			Err(err) => return Err(err),
+		}
+	};
+	pipe.write_all(payload).await?;
+	pipe.flush().await?;
+	return Ok(());
+}
+
 /// `$CLAUDE_CONFIG_DIR/sessions`, or `~/.claude/sessions`.
 fn sessionsDir_get() -> Option<PathBuf>
 {
@@ -276,9 +362,5 @@ fn sessionsDir_get() -> Option<PathBuf>
 	{
 		return Some(PathBuf::from(dir).join("sessions"));
 	}
-	return Some(
-		PathBuf::from(std::env::var_os("HOME")?)
-			.join(".claude")
-			.join("sessions"),
-	);
+	return Some(crate::args::home_get()?.join(".claude").join("sessions"));
 }

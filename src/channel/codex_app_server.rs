@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::net::UnixStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -22,7 +21,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// An open JSON-RPC connection to the daemon.
 pub struct CodexAppServer
 {
-	socket: WebSocketStream<UnixStream>,
+	socket: WebSocketStream<Stream>,
 	nextId: u64,
 }
 
@@ -37,7 +36,7 @@ impl CodexAppServer
 		{
 			return Ok(None);
 		};
-		let stream = match tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&path)).await
+		let stream = match tokio::time::timeout(CONNECT_TIMEOUT, stream_connect(&path)).await
 		{
 			Ok(Ok(stream)) => stream,
 			Ok(Err(err)) =>
@@ -215,6 +214,60 @@ impl CodexAppServer
 			}
 		}
 	}
+}
+
+#[cfg(unix)]
+type Stream = tokio::net::UnixStream;
+#[cfg(windows)]
+type Stream = tokio::io::DuplexStream;
+
+#[cfg(unix)]
+async fn stream_connect(path: &std::path::Path) -> std::io::Result<Stream>
+{
+	return tokio::net::UnixStream::connect(path).await;
+}
+
+/// Windows: the daemon also listens on an AF_UNIX socket (observed in a VM), which
+/// tokio cannot open there. A blocking `uds_windows` socket, bridged to an async
+/// duplex by two threads; both end when either side closes.
+#[cfg(windows)]
+async fn stream_connect(path: &std::path::Path) -> std::io::Result<Stream>
+{
+	use std::io::{Read, Write};
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	let path = path.to_path_buf();
+	let socket = tokio::task::spawn_blocking(move || uds_windows::UnixStream::connect(path))
+		.await
+		.map_err(std::io::Error::other)??;
+	let socket = std::sync::Arc::new(socket);
+	let (ours, theirs) = tokio::io::duplex(64 * 1024);
+	let (mut fromUs, mut toUs) = tokio::io::split(theirs);
+	let runtime = tokio::runtime::Handle::current();
+
+	// daemon → us
+	let reader = socket.clone();
+	let readerRuntime = runtime.clone();
+	std::thread::spawn(move || {
+		let mut buffer = [0u8; 8192];
+		while let Ok(count) = (&*reader).read(&mut buffer)
+			&& count > 0
+			&& readerRuntime
+				.block_on(toUs.write_all(&buffer[..count]))
+				.is_ok()
+		{}
+		let _ = readerRuntime.block_on(toUs.shutdown());
+	});
+	// us → daemon
+	std::thread::spawn(move || {
+		let mut buffer = [0u8; 8192];
+		while let Ok(count) = runtime.block_on(fromUs.read(&mut buffer))
+			&& count > 0
+			&& (&*socket).write_all(&buffer[..count]).is_ok()
+		{}
+		let _ = socket.shutdown(std::net::Shutdown::Both);
+	});
+	return Ok(ours);
 }
 
 /// `$CODEX_HOME/app-server-control/app-server-control.sock`.
