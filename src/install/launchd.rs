@@ -80,8 +80,40 @@ pub fn start(file: &Path) -> Result<(), String>
 {
 	let domain = domain_get()?;
 	// an agent already loaded keeps its old definition: unload it first
-	let _ = launchctl(&["bootout", &format!("{}/{}", domain, NAME)]);
-	return launchctl(&["bootstrap", &domain, &file.display().to_string()]);
+	let target = format!("{}/{}", domain, NAME);
+	let _ = launchctl(&["bootout", &target]);
+	// bootout returns before the agent is gone: bootstrapping meanwhile fails
+	// with "5: Input/output error", so wait for it, then retry a few times
+	let mut waited = 0;
+	while isLoaded(&target) && waited < 100
+	{
+		std::thread::sleep(std::time::Duration::from_millis(100));
+		waited += 1;
+	}
+	let file = file.display().to_string();
+	let mut result = launchctl(&["bootstrap", &domain, &file]);
+	for _ in 0..5
+	{
+		if result.is_ok()
+		{
+			break;
+		}
+		std::thread::sleep(std::time::Duration::from_secs(1));
+		result = launchctl(&["bootstrap", &domain, &file]);
+	}
+	return result;
+}
+
+/// The agent is still known to launchd (loaded, possibly stopping).
+fn isLoaded(target: &str) -> bool
+{
+	return Command::new("launchctl")
+		.args(["print", target])
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.status()
+		.is_ok_and(|status| status.success());
 }
 
 /// Unloads (stops) the agent, then removes its plist.

@@ -9,5 +9,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# CARGO_TARGET_DIR respecté (ex. dépôt partagé entre deux systèmes)
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
 cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml"
-exec "$ROOT/target/release/agent_defibrillator" install "$@"
+exec "$TARGET/release/agent_defibrillator" install "$@"

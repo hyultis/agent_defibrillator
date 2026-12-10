@@ -435,35 +435,7 @@ fn claudeCli_find(layout: &Layout) -> Option<PathBuf>
 	{
 		return Some(found);
 	}
-	// versions bundled by Claude Desktop (macOS location to confirm on a real Mac)
-	#[cfg(target_os = "macos")]
-	let desktopDir = layout
-		.home
-		.join("Library")
-		.join("Application Support")
-		.join("Claude");
-	#[cfg(not(target_os = "macos"))]
-	let desktopDir = layout.home.join(".config").join("Claude");
-	let bundled = desktopDir.join("claude-code");
-	let mut candidates: Vec<PathBuf> = std::fs::read_dir(&bundled)
-		.into_iter()
-		.flatten()
-		.flatten()
-		.flat_map(|version| {
-			std::fs::read_dir(version.path())
-				.into_iter()
-				.flatten()
-				.flatten()
-		})
-		.map(|build| build.path().join("claude"))
-		.filter(|file| file.is_file())
-		.collect();
-	candidates.sort_by_key(|file| {
-		std::fs::metadata(file)
-			.and_then(|meta| meta.modified())
-			.ok()
-	});
-	if let Some(found) = candidates.pop()
+	if let Some(found) = crate::application::claudeDesktop_find(&layout.home)
 	{
 		return Some(found);
 	}

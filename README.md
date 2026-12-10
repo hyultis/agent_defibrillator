@@ -14,8 +14,9 @@ configuration, never content from the caller.
 | Codex | Linux, macOS ¹ | ✅ yes | new turn on the thread through the `codex app-server` daemon |
 | ChatGPT Desktop | Linux, macOS | ❌ no, waiting for [openai/codex#54683](https://github.com/openai/codex/issues/54683) | it keeps its Codex threads to itself, so the daemon refuses to write to them |
 
-¹ macOS (Apple Silicon) is experimental: it builds and installs, but waking real
-agents on a Mac has not been tested yet. Windows is not supported yet.
+¹ macOS (Apple Silicon) is experimental: tested in a macOS VM (install, waking
+between Codex and Claude Desktop), not yet on a real Apple Silicon Mac. Windows
+is not supported yet.
 
 A closed session falls back to a resume command (`claude --resume …`,
 `codex exec resume …`) when one is configured.

@@ -143,7 +143,10 @@ impl PulseRequest<'_>
 			("from", self.from),
 		])?;
 
-		let mut command = Command::new(&self.application.command);
+		// `claude` of Claude Desktop is not in PATH: resolved here rather than by the OS
+		let program = crate::application::executable_find(&self.application.command)
+			.unwrap_or_else(|| PathBuf::from(&self.application.command));
+		let mut command = Command::new(program);
 		command
 			.args(args)
 			.current_dir(&self.session.cwd)
