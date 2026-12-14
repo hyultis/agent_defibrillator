@@ -410,7 +410,7 @@ async fn service_install(layout: &Layout, port: u16) -> Result<(), String>
 		)
 	})?;
 	file_write(&layout.serviceFile, &definition, 0o644)?;
-	service::start(&layout.serviceFile)?;
+	service::start(&layout.serviceFile, port)?;
 
 	let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
 	for _ in 0..50

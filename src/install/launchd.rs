@@ -76,7 +76,7 @@ pub fn content_get(binary: &Path, configDir: &Path, port: u16, path: &str) -> St
 }
 
 /// (Re)loads the agent from its freshly written plist; `RunAtLoad` starts it.
-pub fn start(file: &Path) -> Result<(), String>
+pub fn start(file: &Path, _port: u16) -> Result<(), String>
 {
 	let domain = domain_get()?;
 	// an agent already loaded keeps its old definition: unload it first
