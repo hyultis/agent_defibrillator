@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.2.1 — 2026-12-14
 
 - Windows: reinstalling or upgrading over a running server no longer leaves the
   service stopped (the new server was started before the old one had released
-  its port).
+  its port), and `install` no longer reports a stopped service as active.
 
 ## 1.2.0 — 2026-12-10
 
