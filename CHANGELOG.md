@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.2.1 — 2026-12-15
 
 - Windows: reinstalling or upgrading over a running server no longer leaves the
   service stopped (the new server was started before the old one had released
-  its port).
+  its port), and `install` no longer reports a stopped service as active.
+- Dependencies updated; `chrono` (unmaintained, RUSTSEC-2026-0543) is gone, now
+  that `rmcp` 3.14 makes it optional.
 
 ## 1.2.0 — 2026-12-10
 
