@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.1 — 2026-12-14
+## 1.2.1 — 2026-12-15
 
 - Windows: reinstalling or upgrading over a running server no longer leaves the
   service stopped (the new server was started before the old one had released
